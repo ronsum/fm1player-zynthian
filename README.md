@@ -79,7 +79,12 @@ Run these in the SSH session, in `/root/fm1player`.
 4. The first time: enable the plugin in Webconf -> Engines, restart the UI, and add "FM1Player" as an instrument in a chain.
 
 To change the set of firmwares later, run `sh build.sh` again with the names you want (it replaces what was built before),
-then repeat step 3. The banks (one per firmware) are made from `cores/` when the bundle is built. Presets and saved
+then repeat step 3. The banks (one per firmware, one preset per patch) follow the cores found: each time the plugin is
+loaded it rewrites the bundle's `presets.ttl` for them (only when that changes), from `patches.txt` (the patch names it
+knows; a firmware not listed there gets a bank named after its id with 16 presets "Step NN"). So a core can also be
+added or removed in the bundle's `cores/` (or `$FM1_CORES`, `~/.fm1player/cores`) without a rebuild: load the plugin
+again and the banks follow (zynthian reads them again when the file changes; other hosts may need a rescan).
+`FM1_PRESETS_WRITE=0` stops the rewrite (e.g. for a read-only bundle; `presets.ttl` is then the one made at build). Presets and saved
 snapshots keep the firmware by its id (the core's file name without `.fm1core`), so adding or removing a core does not
 change which firmware they load; one whose core is gone leaves the running firmware as it is. (States saved by v0.2.2
 and earlier hold only the firmware's position in the alphabetical list, and are read that way.)

@@ -80,24 +80,45 @@ OFFSET = {"grimm": 1}                                     # the Presets value of
 COUNT = {"fmini": 100, "felucca": 71, "coralflower": 51, "vector37": 32, "choralroot": 26, "echofield": 31, "grimm": 40, "mutabledreams": 272, "zen1": 3}
 LABEL = {"fmini": "Patch", "felucca": "Patch"}
 DEFAULT_COUNT = 16
-if ids != ["none"]:
-    outdir = os.path.dirname(os.path.abspath(out_path))
-    pre = ("@prefix lv2:   <http://lv2plug.in/ns/lv2core#> .\n@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .\n"
-           "@prefix pset:  <http://lv2plug.in/ns/ext/presets#> .\n@prefix state: <http://lv2plug.in/ns/ext/state#> .\n")
-    plug = "<urn:fm1player:lv2>"
-    ttl = pre
-    man = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "manifest.ttl")).read() + "\n@prefix pset:  <http://lv2plug.in/ns/ext/presets#> .\n"
-    for fi, fid in enumerate(ids):
-        bank = "<urn:fm1player:bank:%s>" % fid
-        ttl += "\n%s a pset:Bank ; lv2:appliesTo %s ; rdfs:label \"%s\" .\n" % (bank, plug, NAMES.get(fid, fid))
-        n = COUNT.get(fid, DEFAULT_COUNT)
-        for k in range(n):
-            uri = "<urn:fm1player:preset:%s:%03d>" % (fid, k)
-            lab = LABELS[fid][k] if fid in LABELS else ("%0*d %s" % (DIGITS.get(fid, 3), k + BASE.get(fid, 1), PATCHES[fid][k])) if fid in PATCHES else ("%s %02d" % (LABEL.get(fid, "Step"), k))
-            ttl += ("%s a pset:Preset ; lv2:appliesTo %s ; pset:bank %s ; rdfs:label \"%s\" ;\n"
-                    "    state:state [ <urn:fm1player:lv2#firmware_id> \"%s\" ; <urn:fm1player:lv2#firmware> %d ; <urn:fm1player:lv2#patch> %d ] .\n"
-                    % (uri, plug, bank, lab, fid, fi, k + OFFSET.get(fid, 0)))
+# CATALOG: what the plugin knows of each firmware, by id: (bank label, patch offset, [preset labels]). It is written to the
+# bundle as patches.txt, from which the plugin rewrites presets.ttl when it is loaded (fp_presets_write in fm1player_lv2.c):
+# the banks then follow the cores actually found. A firmware not in it gets a bank named after its id and DEFAULT_COUNT
+# presets "Step NN". presets_ttl() and fp_presets_write must make the same text (test/harness.c compares them).
+def label(fid, k):
+    if fid in LABELS:
+        return LABELS[fid][k]
+    if fid in PATCHES:
+        return "%0*d %s" % (DIGITS.get(fid, 3), k + BASE.get(fid, 1), PATCHES[fid][k])
+    return "%s %02d" % (LABEL.get(fid, "Step"), k)
+CATALOG = {fid: (NAMES[fid], OFFSET.get(fid, 0), [label(fid, k) for k in range(COUNT.get(fid, DEFAULT_COUNT))]) for fid in NAMES}
 
-    open(os.path.join(outdir, "presets.ttl"), "w").write(ttl)
-    open(os.path.join(outdir, "manifest.ttl"), "w").write(man)
-    print("banks:", len(ids), "presets:", sum(COUNT.get(i, DEFAULT_COUNT) for i in ids))
+def ttl_str(t):
+    return t.replace("\\", "\\\\").replace('"', '\\"')
+
+def presets_ttl(ids, catalog):
+    plug = "<urn:fm1player:lv2>"
+    ttl = ("@prefix lv2:   <http://lv2plug.in/ns/lv2core#> .\n@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .\n"
+           "@prefix pset:  <http://lv2plug.in/ns/ext/presets#> .\n@prefix state: <http://lv2plug.in/ns/ext/state#> .\n")
+    for fi, fid in enumerate(ids):
+        name, offset, labels = catalog.get(fid, (fid, 0, ["Step %02d" % k for k in range(DEFAULT_COUNT)]))
+        bank = "<urn:fm1player:bank:%s>" % fid
+        ttl += "\n%s a pset:Bank ; lv2:appliesTo %s ; rdfs:label \"%s\" .\n" % (bank, plug, ttl_str(name))
+        for k, lab in enumerate(labels):
+            ttl += ("<urn:fm1player:preset:%s:%03d> a pset:Preset ; lv2:appliesTo %s ; pset:bank %s ; rdfs:label \"%s\" ;\n"
+                    "    state:state [ <urn:fm1player:lv2#firmware_id> \"%s\" ; <urn:fm1player:lv2#firmware> %d ; <urn:fm1player:lv2#patch> %d ] .\n"
+                    % (fid, k, plug, bank, ttl_str(lab), fid, fi, k + offset))
+    return ttl
+
+outdir = os.path.dirname(os.path.abspath(out_path))
+with open(os.path.join(outdir, "patches.txt"), "w") as f:
+    f.write("# FM1Player: the banks and presets of the firmwares it knows (made by gen_ttl.py). One line a firmware, tab separated:\n"
+            "# id, bank label, patch offset (the Presets value of the first), the preset labels separated by |\n")
+    for fid in sorted(CATALOG):
+        name, offset, labels = CATALOG[fid]
+        assert not any(c in t for t in [fid, name] + labels for c in "\t|\n"), fid
+        f.write("%s\t%s\t%d\t%s\n" % (fid, name, offset, "|".join(labels)))
+man = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "manifest.ttl")).read()
+open(os.path.join(outdir, "manifest.ttl"), "w").write(man)
+if ids != ["none"]:
+    open(os.path.join(outdir, "presets.ttl"), "w").write(presets_ttl(ids, CATALOG))
+    print("banks:", len(ids), "presets:", sum(len(CATALOG.get(i, (0, 0, [0] * DEFAULT_COUNT))[2]) for i in ids))

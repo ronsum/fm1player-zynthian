@@ -168,6 +168,7 @@ int main(int argc, char **argv)
     midi_t = map_cb(0, LV2_MIDI__MidiEvent);
     system("rm -rf out/data");
     setenv("FM1_DATA", "out/data", 1);
+    setenv("FM1_PRESETS_WRITE", "0", 1);                    /* (the bundle here is the source tree: no presets.ttl written into it) */
     t0 = now_s();
     h = d->instantiate(d, rate, "..", feats);               /* the bundle is "..": its cores/ folder */
     CHECK(h != 0, "instantiate at %.0f Hz took %.0f ms", rate, (now_s() - t0) * 1000.0);
@@ -232,6 +233,28 @@ int main(int argc, char **argv)
     CHECK(peak > 0.01 && peak <= 1.0, "audible and not clipping (peak %.3f)", peak);
     CHECK(e_seg[4] > 0.0, "the second firmware sounds with MIDI notes");
     CHECK(fpdbg(2) - u0 < 1000, "few underruns (%d, of which core loads account for the silence)", fpdbg(2) - u0);
+    {   /* banks and presets made at load: the same text as gen_ttl.py's, written only when it changes */
+        struct stat st0, st1;
+        int r;
+        unsetenv("FM1_PRESETS_WRITE");
+        setenv("FM1_BUNDLE", "out/bundle", 1);
+        r = system("rm -rf out/bundle out/ref && mkdir -p out/bundle out/ref && python3 ../gen_ttl.py out/bundle/fm1player.ttl ../cores >/dev/null"
+                   " && cp out/bundle/presets.ttl out/ref/");
+        CHECK(r == 0, "gen_ttl.py made a bundle's presets.ttl and patches.txt");
+        stat("out/bundle/presets.ttl", &st0);
+        CHECK(fpdbg(5) == 0, "presets.ttl from gen_ttl.py is the one the plugin makes: not written again");
+        stat("out/bundle/presets.ttl", &st1);
+        CHECK(st0.st_mtim.tv_sec == st1.st_mtim.tv_sec && st0.st_mtim.tv_nsec == st1.st_mtim.tv_nsec, "its modification time is kept");
+        r = system("sed -i '$d' out/bundle/presets.ttl");                     /* (a core list that changed: another text) */
+        CHECK(fpdbg(5) == 1, "a presets.ttl that differs is written again");
+        CHECK(system("cmp -s out/bundle/presets.ttl out/ref/presets.ttl") == 0, "... with the same text as gen_ttl.py");
+        r = system("rm out/bundle/patches.txt");
+        CHECK(fpdbg(5) == 1 && system("grep -q 'rdfs:label \"Step 15\"' out/bundle/presets.ttl") == 0,
+              "without patches.txt each firmware gets 16 presets 'Step NN'");
+        setenv("FM1_PRESETS_WRITE", "0", 1);
+        CHECK(fpdbg(5) == -1, "FM1_PRESETS_WRITE=0 turns it off");
+        (void)r;
+    }
     d->deactivate(h);
     d->cleanup(h);
     { char p[64]; snprintf(p, sizeof p, "/dev/shm/fm1player_%d", (int)getpid()); CHECK(access(p, F_OK) != 0, "shared memory removed at cleanup"); }

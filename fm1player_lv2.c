@@ -14,6 +14,7 @@
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <string.h>
 #include <stdint.h>
 #include <math.h>
@@ -126,6 +127,161 @@ static void fp_scan(const char *bundle)
             fp_ncores = n;
         }
     }
+}
+
+/* ------------------------------------------------- banks and presets, at load --- */
+/* The banks (one per firmware) and presets (one per patch) the host offers are in <bundle>/presets.ttl. At load the plugin
+ * makes that file again for the cores it found, from <bundle>/patches.txt (the labels gen_ttl.py knows; a firmware not in
+ * it gets a bank named after its id and FP_DEFAULT_PRESETS presets "Step NN"), so adding or removing a core changes the
+ * banks with no rebuild. The file is written only when its text changes (to a temporary file, then renamed), so its
+ * modification time tells a host that caches presets (zynthian) when to read it again. The text is the same as
+ * gen_ttl.py's presets_ttl(); FM1_PRESETS_WRITE=0 turns this off. */
+#define FP_DEFAULT_PRESETS 16
+typedef struct { char *s; size_t n, cap; int bad; } fp_buf_t;
+static void fp_buf_put(fp_buf_t *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void fp_buf_put(fp_buf_t *b, const char *fmt, ...)
+{
+    va_list ap;
+    int k;
+    if (b->bad)
+        return;
+    for (;;) {
+        va_start(ap, fmt);
+        k = vsnprintf(b->s ? b->s + b->n : 0, b->s ? b->cap - b->n : 0, fmt, ap);
+        va_end(ap);
+        if (k < 0) { b->bad = 1; return; }
+        if (b->s && b->n + (size_t)k < b->cap) { b->n += (size_t)k; return; }
+        {
+            size_t cap = (b->cap ? b->cap * 2 : 65536) + (size_t)k;
+            char *t = realloc(b->s, cap);
+            if (!t) { b->bad = 1; return; }
+            b->s = t;
+            b->cap = cap;
+        }
+    }
+}
+static void fp_buf_str(fp_buf_t *b, const char *t, size_t n)  /* a Turtle string's text: " and \ escaped */
+{
+    size_t i;
+    for (i = 0; i < n; i++)
+        fp_buf_put(b, (t[i] == '"' || t[i] == '\\') ? "\\%c" : "%c", t[i]);
+}
+static char *fp_read_file(const char *path, size_t *len)
+{
+    FILE *f = fopen(path, "rb");
+    char *s = 0;
+    long n;
+    if (!f)
+        return 0;
+    if (fseek(f, 0, SEEK_END) == 0 && (n = ftell(f)) >= 0 && fseek(f, 0, SEEK_SET) == 0 && (s = malloc((size_t)n + 1))) {
+        if (fread(s, 1, (size_t)n, f) != (size_t)n) { free(s); s = 0; }
+        else { s[n] = 0; if (len) *len = (size_t)n; }
+    }
+    fclose(f);
+    return s;
+}
+/* The line of patches.txt for id (id TAB bank TAB offset TAB labels|...), or 0 */
+static const char *fp_catalog_line(const char *cat, const char *id)
+{
+    size_t l = strlen(id);
+    const char *p = cat;
+    while (p && *p) {
+        if (*p != '#' && !strncmp(p, id, l) && p[l] == '\t')
+            return p;
+        p = strchr(p, '\n');
+        if (p) p++;
+    }
+    return 0;
+}
+static char *fp_presets_text(const char *cat, size_t *len)
+{
+    static const char plug[] = "<urn:fm1player:lv2>";
+    fp_buf_t b = {0, 0, 0, 0};
+    int fi, k;
+    fp_buf_put(&b, "@prefix lv2:   <http://lv2plug.in/ns/lv2core#> .\n@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .\n"
+                   "@prefix pset:  <http://lv2plug.in/ns/ext/presets#> .\n@prefix state: <http://lv2plug.in/ns/ext/state#> .\n");
+    for (fi = 0; fi < fp_ncores; fi++) {
+        const char *id = fp_core_id[fi], *line = cat ? fp_catalog_line(cat, id) : 0;
+        const char *name = id, *labs = 0, *t1, *t2, *t3, *end;
+        size_t name_n = strlen(id);
+        int offset = 0;
+        if (line && (t1 = strchr(line, '\t')) && (t2 = strchr(t1 + 1, '\t')) && (t3 = strchr(t2 + 1, '\t'))) {
+            end = strchr(t3 + 1, '\n');
+            if (!end) end = t3 + 1 + strlen(t3 + 1);
+            name = t1 + 1; name_n = (size_t)(t2 - name);
+            offset = atoi(t2 + 1);
+            labs = t3 + 1;
+        } else {
+            end = 0;
+        }
+        fp_buf_put(&b, "\n<urn:fm1player:bank:%s> a pset:Bank ; lv2:appliesTo %s ; rdfs:label \"", id, plug);
+        fp_buf_str(&b, name, name_n);
+        fp_buf_put(&b, "\" .\n");
+        for (k = 0; labs ? labs < end : k < FP_DEFAULT_PRESETS; k++) {
+            const char *lab = labs, *bar;
+            size_t lab_n;
+            char step[16];
+            if (labs) {
+                bar = memchr(labs, '|', (size_t)(end - labs));
+                lab_n = (size_t)((bar ? bar : end) - labs);
+                labs = bar ? bar + 1 : end;
+            } else {
+                lab_n = (size_t)snprintf(step, sizeof step, "Step %02d", k);
+                lab = step;
+            }
+            fp_buf_put(&b, "<urn:fm1player:preset:%s:%03d> a pset:Preset ; lv2:appliesTo %s ; pset:bank <urn:fm1player:bank:%s> ; rdfs:label \"",
+                       id, k, plug, id);
+            fp_buf_str(&b, lab, lab_n);
+            fp_buf_put(&b, "\" ;\n    state:state [ <urn:fm1player:lv2#firmware_id> \"%s\" ; <urn:fm1player:lv2#firmware> %d ; <urn:fm1player:lv2#patch> %d ] .\n",
+                       id, fi, k + offset);
+        }
+    }
+    if (b.bad) {
+        free(b.s);
+        return 0;
+    }
+    *len = b.n;
+    return b.s;
+}
+/* returns 1: written, 0: already up to date, -1: not written (no cores, turned off or an error) */
+static int fp_presets_write(const char *bundle)
+{
+    const char *env = getenv("FM1_PRESETS_WRITE");
+    char path[700], tmp[720];
+    char *cat, *text, *old;
+    size_t n = 0, on = 0;
+    int ret = -1;
+    if (!fp_ncores || (env && !strcmp(env, "0")))
+        return -1;
+    snprintf(path, sizeof path, "%s/patches.txt", bundle);
+    cat = fp_read_file(path, 0);
+    text = fp_presets_text(cat, &n);
+    free(cat);
+    if (!text)
+        return -1;
+    snprintf(path, sizeof path, "%s/presets.ttl", bundle);
+    old = fp_read_file(path, &on);
+    if (old && on == n && !memcmp(old, text, n)) {
+        ret = 0;
+    } else {
+        FILE *f;
+        snprintf(tmp, sizeof tmp, "%s.%d.tmp", path, (int)getpid());
+        if ((f = fopen(tmp, "wb"))) {
+            int ok = fwrite(text, 1, n, f) == n;
+            ok = !fclose(f) && ok;
+            if (ok && !rename(tmp, path)) {
+                ret = 1;
+                fprintf(stderr, "fm1player: wrote %s for the %d firmware(s) found\n", path, fp_ncores);
+            } else {
+                unlink(tmp);
+            }
+        }
+        if (ret < 0)
+            fprintf(stderr, "fm1player: could not write %s (%s): the banks are as they were\n", path, strerror(errno));
+    }
+    free(old);
+    free(text);
+    return ret;
 }
 
 /* -------------------------------------------------------- shared-memory screen --- */
@@ -611,6 +767,7 @@ static LV2_Handle fp_instantiate(const LV2_Descriptor *d, double rate, const cha
     fp_scan(z->bundle);
     if (!fp_ncores)
         fprintf(stderr, "fm1player: no *.fm1core in $FM1_CORES, %s/cores or ~/.fm1player/cores: silent\n", z->bundle);
+    fp_presets_write(z->bundle);                         /* (the banks follow the cores found) */
     z->midi_ev = z->map->map(z->map->handle, LV2_MIDI__MidiEvent);
     z->k_fw = z->map->map(z->map->handle, FP_URI "#firmware");
     z->k_fw_id = z->map->map(z->map->handle, FP_URI "#firmware_id");
@@ -813,5 +970,6 @@ LV2_SYMBOL_EXPORT int fm1player_debug(int what)
     if (what == 2) return (int)fp_underruns;
     if (what == 3) return fp_loaded;
     if (what == 4) return fp_ncores;
+    if (what == 5) { const char *b = getenv("FM1_BUNDLE"); return fp_presets_write(b ? b : ".."); }
     return -999;
 }

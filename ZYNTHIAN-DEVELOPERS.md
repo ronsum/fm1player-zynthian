@@ -14,7 +14,7 @@ playing.
 
 | File | |
 | --- | --- |
-| `fm1player_lv2.c`, `fm1player.map`, `Makefile`, `manifest.ttl`, `gen_ttl.py` | the plugin; `gen_ttl.py` writes `fm1player.ttl` from the cores found in `cores/` (the Firmware port's list) |
+| `fm1player_lv2.c`, `fm1player.map`, `Makefile`, `manifest.ttl`, `gen_ttl.py` | the plugin; `gen_ttl.py` writes `fm1player.ttl`, `patches.txt` (the patch names) and `presets.ttl` (banks and presets) for the cores in `cores/`. The plugin rewrites `presets.ttl` at load for the cores it finds, so the bundle must be writable for the banks to follow added or removed cores; zynthian-ui regenerates a plugin's presets cache when its TTL files are newer than the cache (`zynthian_lv2.refresh_plugin_presets_cache`) |
 | `widget/zynthian_widget_fm1player.py`, `widget/zynthian_widget_fm1player.html` | the widget (a `zynthian_widget_base` subclass) and its help page, copied into the plugin bundle and declared in its `manifest.ttl` (`zyngui:widget`, apiVersion 1, `zyngui:help`) |
 | `.github/`, `tools/`, `package/`, `VERSION` | CI build and releases (with the cores and their sources), the zynthian package (Plugins/FM1Player) |
 | `build.sh`, `build_cores.sh`, `build_extra_cores.sh`, `webcore/`, `zen1core/` | download the firmwares at pinned commits and build each as a `*.fm1core` module; the adapters are small C shims |
