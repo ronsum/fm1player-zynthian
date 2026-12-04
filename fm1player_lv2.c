@@ -53,7 +53,7 @@ static const uint8_t fp_enc_role[6] = {FM1P_E_SELECT, FM1P_E_ALGO, FM1P_E_K1, FM
 /* ---------------------------------------------------- host -> worker queue --- */
 typedef struct { uint8_t kind; uint8_t a; int32_t v; } fp_cmd_t;
 enum { K_MIDI, K_ENC, K_BTN, K_MASTER, K_KEY, K_ALLOFF };
-#define CQ 1024u
+#define CQ 32768u                                     /* (a whole SysEx memory dump: 56 KB = ~19k USB-MIDI packets) */
 #define FP_STEP_MS 30u                                   /* device ms between track steps, and the default for a firmware not listed in fp_start */
 static fp_cmd_t fp_q[CQ];
 static uint32_t fp_qw, fp_qr;                            /* single producer (audio), single consumer (worker) */
@@ -365,12 +365,13 @@ static int fp_dev_open(fp_dev_t *d, int idx)
     return 1;
 }
 
-static void fp_do(fp_dev_t *d, const fp_cmd_t *c)
+static int fp_do(fp_dev_t *d, const fp_cmd_t *c)    /* 0: the core has no room now, offer it again */
 {
     fm1panel_t *p = d->c->panel;
     switch (c->kind) {
     case K_MIDI:
-        d->c->midi_in((uint32_t)c->v);
+        if (d->c->midi_in((uint32_t)c->v) == 0)
+            return 0;
         break;
     case K_ENC:
         if (d->tracks > 1 && c->a == FM1P_E_ALGO)
@@ -409,6 +410,7 @@ static void fp_do(fp_dev_t *d, const fp_cmd_t *c)
         p->keys = 0;
         break;
     }
+    return 1;
 }
 
 static void fp_dbg(const char *what, float v);
@@ -497,7 +499,8 @@ static void *fp_worker(void *arg)
             uint32_t i;
             while (__atomic_load_n(&fp_qr, __ATOMIC_RELAXED) != __atomic_load_n(&fp_qw, __ATOMIC_ACQUIRE)) {
                 uint32_t r = __atomic_load_n(&fp_qr, __ATOMIC_RELAXED);
-                fp_do(&d, &fp_q[r % CQ]);
+                if (!fp_do(&d, &fp_q[r % CQ]))
+                    break;                               /* (the core is full: run it, then offer the rest again) */
                 __atomic_store_n(&fp_qr, r + 1u, __ATOMIC_RELEASE);
             }
             if (d.btn_held) {
@@ -569,8 +572,21 @@ static void fp_midi(fp_t *z, const uint8_t *m, uint32_t sz)
 {
     uint32_t st, d1, d2, cin;
     int notes_as_keys = z->cp[C_NOTES - C_LEVEL] && *z->cp[C_NOTES - C_LEVEL] >= 0.5f;
+    if (sz >= 2 && m[0] == 0xF0u) {                      /* SysEx: as USB-MIDI packets, CIN 4 (3 bytes, more follow), 5/6/7 (ends with 1/2/3) */
+        uint32_t i = 0;
+        while (i < sz) {
+            uint32_t n = sz - i >= 3u ? 3u : sz - i, pkt = 0, j;
+            const int last = i + n >= sz;
+            for (j = 0; j < n; j++)
+                pkt |= (uint32_t)m[i + j] << (8u * (j + 1u));
+            pkt |= last ? 4u + n : 4u;
+            fp_push(K_MIDI, 0, (int32_t)pkt);
+            i += n;
+        }
+        return;
+    }
     if (sz < 1 || m[0] < 0x80u || m[0] >= 0xF0u)
-        return;                                          /* channel messages only (SysEx / clock are not passed) */
+        return;                                          /* channel messages and SysEx only (clock etc. are not passed) */
     st = m[0];
     d1 = sz > 1 ? m[1] & 0x7Fu : 0;
     d2 = sz > 2 ? m[2] & 0x7Fu : 0;
