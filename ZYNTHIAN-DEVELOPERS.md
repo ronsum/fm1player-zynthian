@@ -48,7 +48,7 @@ LICENSES/). Trademarks (FM-1, Felucca, Mutable Instruments, DX7) are their owner
 ## Suggestions for including it
 
 1. **Build at image time, pinned.** Build the plugin and the chosen cores when the image is made, from the commits in
-   `build_cores.sh` / `build_extra_cores.sh`, and decide which cores to include (`sh build.sh zen1 felucca ...`). A smaller
+   `build_cores.sh` / `build_extra_cores.sh`, and decide which cores to include (`sh build.sh --source zen1 felucca ...`). A smaller
    default set with the rest optional keeps the image and the licence notices small. Moving a pinned commit is a deliberate
    step: these firmwares change often. The core ABI is versioned, so a mismatch is detected at load.
 2. **Snapshots.** The biggest gap: a firmware's own sounds and settings live in `~/.fm1player/` and are not part of a Zynthian

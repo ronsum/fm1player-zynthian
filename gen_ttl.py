@@ -101,3 +101,6 @@ if ids != ["none"]:
     open(os.path.join(outdir, "presets.ttl"), "w").write(ttl)
     open(os.path.join(outdir, "manifest.ttl"), "w").write(man)
     print("banks:", len(ids), "presets:", sum(COUNT.get(i, DEFAULT_COUNT) for i in ids))
+else:   # no core: a presets.ttl with no bank, so the manifest's reference to it still resolves
+    open(os.path.join(os.path.dirname(os.path.abspath(out_path)), "presets.ttl"), "w").write(
+        "@prefix pset:  <http://lv2plug.in/ns/ext/presets#> .\n")

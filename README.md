@@ -23,7 +23,7 @@ them directly and drives the device clock the way FM1VST's engine does (`engine/
 |---|---|
 | `fm1player_lv2.c` | the plugin: device clock on a worker thread, audio ring, MIDI / knob / button queue, screen to shared memory, per-core flash persistence, live firmware switching |
 | `fm1core.h` | FM1VST's core ABI (ABI 5 and 6 are loaded) |
-| `build.sh` | builds the firmwares you choose and the plugin bundle (runs the two scripts below, then `make bundle`) |
+| `build.sh` | the plugin bundle with the firmwares you choose (none by default, `--all`): downloads them from the current release, else builds them with the two scripts below; then `make bundle` |
 | `build_cores.sh` | builds ChoralRoot, CoralFlower, Felucca, FMini and GR!MM on Linux from FM1VST's recipes into `cores/` |
 | `build_extra_cores.sh`, `webcore/`, `zen1core/` | build Echofield, Mutable Dreams, Vector37 and ZEN-1 from their own repositories (small adapters over their emulators / firmware apps) |
 | `gen_ttl.py`, `manifest.ttl`, `fm1player.map` | the LV2 bundle description (the .ttl lists the cores found in `cores/`) |
@@ -62,14 +62,19 @@ Run these in the SSH session, in `/root/fm1player`.
         apt update
         apt install -y build-essential cmake git lv2-dev python3-pil python3-fonttools
 
-2. Build the firmwares and the plugin bundle (`build/fm1player.lv2`). The first build downloads each firmware from its
-   own repository at a pinned commit (a few hundred MB) and runs their generators: allow some minutes on a Pi 4.
-   Choose which firmwares to include; the **Firmware** port lists exactly the ones built:
+2. Build the plugin bundle (`build/fm1player.lv2`) with the firmwares you choose; the **Firmware** port lists exactly
+   the ones included. With no firmware named, the bundle has none (add cores later, see below):
 
-        sh build.sh                       # all nine
+        sh build.sh                       # no firmware
+        sh build.sh --all                 # all nine
         sh build.sh zen1 grimm felucca    # or only the ones you name
         sh build.sh --list                # the names: choralroot coralflower felucca fmini grimm
                                           #            echofield mutabledreams vector37 zen1
+
+   Each firmware is first taken from FM1Player's current release (the bundle for this machine's architecture,
+   x86_64 or arm64; `FM1_RELEASE=vX.Y.Z` picks another release, `FM1_RELEASE_REPO=owner/repo` another repository).
+   One that cannot be downloaded is built from its own repository at a pinned commit (a few hundred MB, and some
+   minutes on a Pi 4). `--source` builds them all from source, with no download (as the CI does).
 
 3. Install the plugin (the bundle has the widget and its help page in it):
 
