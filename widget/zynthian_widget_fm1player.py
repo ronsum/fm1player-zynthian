@@ -12,6 +12,11 @@
 # frame to shared memory, /dev/shm/fm1player_<pid of the plugin's jalv process>; this widget maps that
 # file and paints it on a canvas.
 #
+# After the frame the plugin publishes what each knob sets (the parameter's name: "E6 RES", "Tempo") and what its values
+# show (the firmware's own text: "50 %", "4.2 kHz", the patch names). When the jalv engine has given a knob controller
+# its range (zynthian_engine_jalv: dynamic range), the widget gives it that name, and those texts as labels with the
+# values as ticks: the controller shows what the FM-1 screen shows. Without a range it has its own name again.
+#
 # Installed in the plugin bundle (fm1player.lv2) with its help page (zynthian_widget_fm1player.html), and
 # declared in the bundle's manifest.ttl as a zyngui:widget UI of the plugin.
 # ******************************************************************************
@@ -34,6 +39,9 @@ MULTI_INSTANCE = True
 SHM_MAGIC = 0x31504D46      # "FMP1", little endian
 SHM_HEADER = 32             # u32 magic, u32 version, u32 seq, u16 w, u16 h, u32 format (1 = RGB888)
 SHM_PATH = "/dev/shm/fm1player_{}"
+LBL_MAGIC = 0x424C4D46      # "FMLB", little endian: the knob label table, after the frame
+LBL_OFFSET = SHM_HEADER + 240 * 240 * 3
+KNOB_SYMBOLS = ("select", "algorithm", "k1", "k2", "k3", "k4", "presets")   # the plugin's knob order
 
 
 class FM1PlayerFrameReader:
@@ -61,6 +69,38 @@ class FM1PlayerFrameReader:
         self.mm = None
         self.fd = None
         self.last_seq = -1
+        self.label_seq = {}
+
+    def read_labels(self):
+        """ The knobs whose labels changed since the last call: {knob index: (min, max, name, [label of min, ...])}.
+        A knob without labels has an empty list, one without a name "". Nothing for a plugin without the table, or one
+        being written. """
+        mm = self.mm
+        changed = {}
+        if mm is None or len(mm) < LBL_OFFSET + 16:
+            return changed
+        try:
+            magic, nknobs, nmax, size = struct.unpack_from("<IIII", mm, LBL_OFFSET)
+            block = 16 + size + nmax * size
+            if magic != LBL_MAGIC or LBL_OFFSET + 16 + nknobs * block > len(mm):
+                return changed
+            for k in range(min(nknobs, len(KNOB_SYMBOLS))):
+                off = LBL_OFFSET + 16 + k * block
+                seq = struct.unpack_from("<I", mm, off)[0]
+                if seq & 1 or self.label_seq.get(k) == seq:
+                    continue
+                vmin, vmax, count = struct.unpack_from("<iiI", mm, off + 4)
+                count = min(count, nmax)
+                raw = mm[off + 16:off + 16 + size + count * size]
+                if struct.unpack_from("<I", mm, off)[0] != seq:
+                    continue        # the plugin wrote while we copied: take it next time
+                texts = [raw[i * size:(i + 1) * size].split(b"\0", 1)[0].decode("utf-8", "replace").strip()
+                         for i in range(count + 1)]
+                self.label_seq[k] = seq
+                changed[k] = (vmin, vmax, texts[0], texts[1:])
+        except Exception:
+            pass
+        return changed
 
     def open(self, path):
         """ Map the frame file. Returns True when it is mapped. """
@@ -117,6 +157,7 @@ class zynthian_widget_fm1player(zynthian_widget_base.zynthian_widget_base):
         self.side = 1
         self.attach_pid = None
         self.attach_try = 0.0
+        self.knob_labels = {}       # knob symbol => (min, max, name, labels) the plugin publishes
 
         self.widget_canvas = tkinter.Canvas(self,
                                             bd=0,
@@ -167,11 +208,62 @@ class zynthian_widget_fm1player(zynthian_widget_base.zynthian_widget_base):
             return False
         return self.reader.open(SHM_PATH.format(pid))
 
+    def update_labels(self):
+        """ Give the knob controllers the texts of their values, when their range is the one the texts are for """
+        for k, entry in self.reader.read_labels().items():
+            self.knob_labels[KNOB_SYMBOLS[k]] = entry
+        if not self.knob_labels:
+            return
+        try:
+            zctrls = self.processor.controllers_dict
+        except Exception:
+            return
+        for symbol, (vmin, vmax, pname, labels) in self.knob_labels.items():
+            zctrl = zctrls.get(symbol)
+            if zctrl is None:
+                continue
+            if not hasattr(zctrl, "fm1_own_name"):
+                # (kept on the controller: a widget made again later must not take a name it gave for its own)
+                zctrl.fm1_own_name = (zctrl.name, zctrl.short_name)
+            matches = getattr(zctrl, "engine_range", False) and zctrl.value_min == vmin and zctrl.value_max == vmax
+            self.set_knob_name(zctrl, pname if matches and pname else None)
+            if not matches:
+                continue    # no range, or it has changed: the labels for it follow
+            ticks = list(range(vmin, vmax + 1))
+            if len(labels) != len(ticks) or len(labels) < 2:
+                labels = ticks = None
+            if zctrl.labels == labels and zctrl.ticks == ticks:
+                continue
+            value = zctrl.value
+            zctrl.labels = labels
+            zctrl.ticks = ticks
+            zctrl.label2value = zctrl.value2label = None
+            zctrl._configure()
+            zctrl.is_toggle = False     # (two labels would make it a toggle: it stays a value)
+            zctrl.value = value
+            zctrl.is_dirty = True
+
+    def set_knob_name(self, zctrl, name):
+        """ Show a knob controller as name (what it sets now), or with its own name again (None) """
+        own_name, own_short = zctrl.fm1_own_name
+        name, short = (name, name) if name else (own_name, own_short)
+        if zctrl.short_name == short and zctrl.name == name:
+            return
+        zctrl.name = name
+        zctrl.short_name = short
+        try:
+            zgui_ctrl = self.zyngui_control.get_zgui_controller(zctrl)
+            if zgui_ctrl:
+                zgui_ctrl.set_title(short)
+        except Exception:
+            pass
+
     def refresh_gui(self):
         if self.reader.mm is None or self.plugin_pid() != self.attach_pid:
             # not mapped yet (the plugin is starting) or the engine was restarted: look again, once a second
             if time.monotonic() - self.attach_try < 1.0 or not self.attach():
                 return
+        self.update_labels()
         data = self.reader.read()
         if data is None:
             return

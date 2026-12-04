@@ -23,7 +23,7 @@ them directly and drives the device clock the way FM1VST's engine does (`engine/
 |---|---|
 | `fm1player_lv2.c` | the plugin: device clock on a worker thread, audio ring, MIDI / knob / button queue, screen to shared memory, per-core flash persistence, live firmware switching |
 | `fm1core.h` | FM1VST's core ABI (ABI 5 and 6 are loaded) |
-| `build.sh` | builds the firmwares you choose and the plugin bundle (runs the two scripts below, then `make bundle`) |
+| `build.sh` | the plugin bundle with the firmwares you choose (none by default, `--all`): downloads them from the current release, else builds them with the two scripts below; then `make bundle` |
 | `build_cores.sh` | builds ChoralRoot, CoralFlower, Felucca, FMini and GR!MM on Linux from FM1VST's recipes into `cores/` |
 | `build_extra_cores.sh`, `webcore/`, `zen1core/` | build Echofield, Mutable Dreams, Vector37 and ZEN-1 from their own repositories (small adapters over their emulators / firmware apps) |
 | `gen_ttl.py`, `manifest.ttl`, `fm1player.map` | the LV2 bundle description (the .ttl lists the cores found in `cores/`) |
@@ -62,14 +62,19 @@ Run these in the SSH session, in `/root/fm1player`.
         apt update
         apt install -y build-essential cmake git lv2-dev python3-pil python3-fonttools
 
-2. Build the firmwares and the plugin bundle (`build/fm1player.lv2`). The first build downloads each firmware from its
-   own repository at a pinned commit (a few hundred MB) and runs their generators: allow some minutes on a Pi 4.
-   Choose which firmwares to include; the **Firmware** port lists exactly the ones built:
+2. Build the plugin bundle (`build/fm1player.lv2`) with the firmwares you choose; the **Firmware** port lists exactly
+   the ones included. With no firmware named, the bundle has none (add cores later, see below):
 
-        sh build.sh                       # all nine
+        sh build.sh                       # no firmware
+        sh build.sh --all                 # all nine
         sh build.sh zen1 grimm felucca    # or only the ones you name
         sh build.sh --list                # the names: choralroot coralflower felucca fmini grimm
                                           #            echofield mutabledreams vector37 zen1
+
+   Each firmware is first taken from FM1Player's current release (the bundle for this machine's architecture,
+   x86_64 or arm64; `FM1_RELEASE=vX.Y.Z` picks another release, `FM1_RELEASE_REPO=owner/repo` another repository).
+   One that cannot be downloaded is built from its own repository at a pinned commit (a few hundred MB, and some
+   minutes on a Pi 4). `--source` builds them all from source, with no download (as the CI does).
 
 3. Install the plugin (the bundle has the widget and its help page in it):
 
@@ -79,7 +84,12 @@ Run these in the SSH session, in `/root/fm1player`.
 4. The first time: enable the plugin in Webconf -> Engines, restart the UI, and add "FM1Player" as an instrument in a chain.
 
 To change the set of firmwares later, run `sh build.sh` again with the names you want (it replaces what was built before),
-then repeat step 3. The banks (one per firmware) are made from `cores/` when the bundle is built. Presets and saved
+then repeat step 3. The banks (one per firmware, one preset per patch) follow the cores found: each time the plugin is
+loaded it rewrites the bundle's `presets.ttl` for them (only when that changes), from `patches.txt` (the patch names it
+knows; a firmware not listed there gets a bank named after its id with 16 presets "Step NN"). So a core can also be
+added or removed in the bundle's `cores/` (or `$FM1_CORES`, `~/.fm1player/cores`) without a rebuild: load the plugin
+again and the banks follow (zynthian reads them again when the file changes; other hosts may need a rescan).
+`FM1_PRESETS_WRITE=0` stops the rewrite (e.g. for a read-only bundle; `presets.ttl` is then the one made at build). Presets and saved
 snapshots keep the firmware by its id (the core's file name without `.fm1core`), so adding or removing a core does not
 change which firmware they load; one whose core is gone leaves the running firmware as it is. (States saved by v0.2.2
 and earlier hold only the firmware's position in the alphabetical list, and are read that way.)
@@ -95,17 +105,25 @@ Notes as keys, Level).
 - **Firmware**: which core runs. Changing it saves the old core's flash and powers the new one on (a second or two of silence).
 - **Notes as keys**: off (default): MIDI goes to the firmware's own MIDI input, as on the unit over USB (its NOTES IN setting
   decides what notes do). On: notes 53..79 (F3..G5) press the panel's 27 keys with their velocity.
-- **Level**: the MASTER pot. **Select, Knob 1..4, Algorithm, Presets**: the panel's endless knobs as ports 0..127
-  (default 64); each *change* of a port turns the knob that many detents (up = clockwise). A port at its end stops:
-  turn it back.
+- **Level**: the MASTER pot. **Select, Knob 1..4, Algorithm, Presets**: the panel's endless knobs as nudge ports:
+  integer -1 / 0 / +1, default 0, `pprops:trigger`. A change to +1 turns the knob one detent clockwise, to -1 one detent
+  anticlockwise; the host puts the port back to 0 after each run (LV2 trigger), so there is no end. A Presets nudge is
+  counted like a preset's patch, so saving a preset after it recalls the same patch (it does not go below the power-on patch).
 - **Btn FX .. OCT+**: the 14 buttons; a 0 -> 1 change presses the button for 60 ms of device time.
+- **What each knob sets now**: for each knob, `<knob>_val`, `<knob>_min` and `<knob>_max` outputs give the value and range
+  of what it sets on the screen showing now, and a `<knob>_set` trigger input (resting at -100000) sets it. They come from
+  the core's knob map (`knob_target()`: ChoralRoot, Felucca and VZ-riban have one; a knob that navigates, or a core with
+  no map, has min = max = 0 and stays a nudge). Presets has the firmware's patch list (patches.txt) as its range. A host
+  that knows the convention (zynthian-ui, see ZYNTHIAN-DEVELOPERS.md) shows such a knob as a value with that range, so an
+  absolute MIDI knob and its LED ring follow the real value.
 - Sounds and settings the firmware saves live in `~/.fm1player/<core>/flash.bin` (`$FM1_DATA` to move them).
 
 ## Limits
 
 - One instance per process (cores keep their state in C globals). Zynthian runs each chain's plugin in its own process, so
   several chains work, each with its own firmware.
-- Zynthian's controllers are the fixed ports above; FM1VST's per-firmware parameter maps (named, absolute values) are not exposed.
+- Only what the knobs set is exposed (see above): its name and value texts reach Zynthian through the widget (the
+  controller is named after the parameter, its values shown as the firmware's text).
 - A firmware may legitimately show an empty screen (ChoralRoot's chord view with nothing held is black).
 - The audio ring keeps about 35 ms ahead, on top of the host's period.
 - The firmware's MIDI output (what the unit sends to a computer) is not forwarded.

@@ -14,7 +14,7 @@ playing.
 
 | File | |
 | --- | --- |
-| `fm1player_lv2.c`, `fm1player.map`, `Makefile`, `manifest.ttl`, `gen_ttl.py` | the plugin; `gen_ttl.py` writes `fm1player.ttl` from the cores found in `cores/` (the Firmware port's list) |
+| `fm1player_lv2.c`, `fm1player.map`, `Makefile`, `manifest.ttl`, `gen_ttl.py` | the plugin; `gen_ttl.py` writes `fm1player.ttl`, `patches.txt` (the patch names) and `presets.ttl` (banks and presets) for the cores in `cores/`. The plugin rewrites `presets.ttl` at load for the cores it finds, so the bundle must be writable for the banks to follow added or removed cores; zynthian-ui regenerates a plugin's presets cache when its TTL files are newer than the cache (`zynthian_lv2.refresh_plugin_presets_cache`) |
 | `widget/zynthian_widget_fm1player.py`, `widget/zynthian_widget_fm1player.html` | the widget (a `zynthian_widget_base` subclass) and its help page, copied into the plugin bundle and declared in its `manifest.ttl` (`zyngui:widget`, apiVersion 1, `zyngui:help`) |
 | `.github/`, `tools/`, `package/`, `VERSION` | CI build and releases (with the cores and their sources), the zynthian package (Plugins/FM1Player) |
 | `build.sh`, `build_cores.sh`, `build_extra_cores.sh`, `webcore/`, `zen1core/` | download the firmwares at pinned commits and build each as a `*.fm1core` module; the adapters are small C shims |
@@ -34,8 +34,64 @@ in each release, `SOURCES.txt` in the bundle), `LICENSE` and `NOTICE`.
 - The screen is published to `/dev/shm/fm1player_<pid>` (mode 0600, a sequence counter around the pixels, RGB888); the
   widget maps it and paints a canvas.
 - Control ports: Level, Firmware (enumeration), Notes as keys, the seven panel knobs (Select, Knob 1..4, Algorithm,
-  Presets) as *relative* ports (a change of value = that many detents), and 14 button ports (a rising edge presses).
+  Presets) as *nudge* ports (integer -1 / 0 / +1, default 0, `pprops:trigger`: a change to +1 / -1 turns the knob one
+  detent; the host is to reset the port to 0 after each run, see "Nudge ports" below), and 14 button ports (a rising edge
+  presses). Then, per knob, what it sets now: `<knob>_set` (a trigger input) and `<knob>_val` / `_min` / `_max` (outputs),
+  see "Dynamic ranges" below.
 - Each firmware's flash image is kept in `~/.fm1player/<id>/flash.bin`.
+
+## Nudge ports (the knobs), and what zynthian-ui would need
+
+The FM-1's knobs are endless, so each knob port is a *nudge*: `lv2:integer`, `pprops:trigger`, `lv2:minimum -1`,
+`lv2:maximum 1`, `lv2:default 0`. A change of the port to +1 turns the knob one detent clockwise, to -1 one detent
+anticlockwise; 0 does nothing. LV2 has no "relative" property for a control port; a trigger port is what it does have, and
+`pprops:trigger` says the host resets an input port to its default after the `run()` that saw it. A trigger whose range is
+-1..+1 around a default of 0 is therefore unambiguous: a bidirectional trigger, i.e. a nudge. The plugin also copes with a
+host that does not reset it (a change of direction still turns the knob), but then two nudges the same way count as one.
+
+What zynthian-ui (oram) does today, and what it would need:
+
+- `zynthian_lv2.get_plugin_ports` already reads `is_trigger`. `zynthian_engine_jalv` makes a trigger port a one-label
+  ("trig") controller, and `zynthian_controller.set_value` sends the value and then sets its own copy to `value_min`
+  without sending that to jalv. So the port stays at the last value, and the controller only nudges up from -1.
+- Detect the nudge: `is_trigger and is_integer and min < 0 < max` (the default is 0). Make that controller an
+  `is_nudge` one whose `nudge(val)` sends `+1` for `val > 0` or `-1` for `val < 0`, shown as a fixed label (e.g. "< >")
+  rather than a value, and not saved in snapshots (its value means nothing).
+- Reset to 0 *in a later period* than the +1 / -1: if both reach the plugin before the same `run()`, it sees no change.
+  The clean place is jalv: after each `run()`, put every `pprops:trigger` input port back to its default (the LV2 spec's
+  meaning; it fixes every trigger port, not only these). Without that, zynthian-ui can send 0 before a nudge in the same
+  direction as the last one, at least one period before the +1 / -1.
+- MIDI learn: map a CC in a relative mode (`zynthian_controller` already decodes relative modes 1..4) to one nudge per
+  step, and an absolute CC to the sign of its change.
+
+## Dynamic ranges (what each knob sets now)
+
+An FM-1 knob sets a different thing on each screen, and LV2 port ranges are fixed. So for each knob port `<knob>` the
+plugin has:
+
+- `<knob>_val`, `<knob>_min`, `<knob>_max` (control outputs): what the knob sets on the screen showing now, from the
+  core's knob map (`fm1core.h`: `param_epoch()`, `knob_target(role)`, `params[]`), refreshed every 16 ms of device time.
+  `min == max` (0, 0): nothing to show (a navigation knob, a menu, or a core with no map): the knob is only a nudge.
+  Presets: the patch list of patches.txt (0 .. count - 1, the patch the plugin has stepped to) when the firmware is in it.
+- `<knob>_set` (a trigger input, `lv2:integer`, resting at -100000, below any range): sets that value, through the
+  parameter's own `set()` (the firmware's panel path), or for Presets by stepping to that patch. Not `pprops:notOnGUI`:
+  jalv leaves such ports out of its controls, and its console could not set it.
+
+Cores with a knob map: ChoralRoot, Felucca, VZ-riban (its map is in the VZ-riban repository, `fm1core/core_vz1.c`).
+
+zynthian-ui (the `riban` changes to `zynthian_engine_jalv`, generic, not FM1Player's): a controller `<sym>` with a
+`<sym>_set` trigger is a *dynamic range* controller. The engine polls `monitors` (10 Hz) and, while
+`<sym>_max > <sym>_min`, gives the controller that range and value (`zynthian_controller.set_engine_range`): the GUI
+encoders, an absolute MIDI CC and its feedback (an APC40 LED ring) then follow the real value, and changes go to
+`<sym>_set` (the last of a fast turn only). Without a range it is the nudge again. Its value is not kept in snapshots.
+
+Names and value texts: a firmware keeps most values as steps (Felucca: resonance 0..127) and shows them its own way ("0 %" ..
+"100 %", cutoff "30 Hz" .. "16.0 kHz"). After the frame in `/dev/shm/fm1player_<pid>` the plugin publishes, for each
+knob, the name of what it sets (the parameter's `name`: "E6 RES") and the text of each of its values (its `text()`, or
+the patch names for Presets; up to 256 values), written again when what the knob sets changes. The widget gives the
+knob's controller that name (and the title on screen) and the texts as labels, with the values as ticks, while the
+controller's range is the one they are for: it then shows what the FM-1 screen shows, and the range, MIDI and feedback
+stay the steps. Without a range the controller has its own name again ("Knob 2"). (Layout: `LBL_OFF` in `fm1player_lv2.c`.)
 
 ## Licensing, for an image
 
@@ -48,7 +104,7 @@ LICENSES/). Trademarks (FM-1, Felucca, Mutable Instruments, DX7) are their owner
 ## Suggestions for including it
 
 1. **Build at image time, pinned.** Build the plugin and the chosen cores when the image is made, from the commits in
-   `build_cores.sh` / `build_extra_cores.sh`, and decide which cores to include (`sh build.sh zen1 felucca ...`). A smaller
+   `build_cores.sh` / `build_extra_cores.sh`, and decide which cores to include (`sh build.sh --source zen1 felucca ...`). A smaller
    default set with the rest optional keeps the image and the licence notices small. Moving a pinned commit is a deliberate
    step: these firmwares change often. The core ABI is versioned, so a mismatch is detected at load.
 2. **Snapshots.** The biggest gap: a firmware's own sounds and settings live in `~/.fm1player/` and are not part of a Zynthian

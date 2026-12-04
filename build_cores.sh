@@ -77,7 +77,7 @@ endforeach()
 message(STATUS "cores: ${FM1_CORE_IDS}")
 EOT
 cmake -S "$BLD" -B "$BLD/b" -DCMAKE_BUILD_TYPE=Release -DCR_PYTHON="$(command -v python3)" \
-      "-DCORES=${CMAKES#;}" "-DCMAKE_C_FLAGS=-I$BLD/shim" "-DCMAKE_CXX_FLAGS=-I$BLD/shim"
+      "-DCORES=${CMAKES#;}" "-DCMAKE_C_FLAGS=-I$BLD/shim -D_DEFAULT_SOURCE" "-DCMAKE_CXX_FLAGS=-I$BLD/shim"
 TARGETS=""
 for a in "$@"; do id=${a%%=*}; TARGETS="$TARGETS ${id}_core"; done
 cmake --build "$BLD/b" --target $TARGETS -j"$(nproc)"

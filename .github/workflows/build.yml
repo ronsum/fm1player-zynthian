@@ -52,8 +52,8 @@ jobs:
         run: |
           v="$(cat VERSION)"
           test "$GITHUB_REF_NAME" = "v$v" || { echo "tag $GITHUB_REF_NAME doesn't match the plugin version v$v (VERSION)"; exit 1; }
-      - name: Build (all firmwares)
-        run: sh build.sh
+      - name: Build (all firmwares, from source)
+        run: sh build.sh --source --all
       - name: Host test
         run: make test
       - name: Check the bundle

@@ -12,7 +12,7 @@
 #include <lv2/atom/atom.h>
 #include <lv2/urid/urid.h>
 #include <lv2/state/state.h>
-#define NPORT 25
+#define NPORT 26
 static LV2_URID map_cb(LV2_URID_Map_Handle h, const char *u) { (void)h; return (LV2_URID)(1 + (unsigned char)u[strlen(u) - 1]); }
 static const void *st_get(LV2_State_Handle sh, uint32_t key, size_t *size, uint32_t *type, uint32_t *flags)
 {
@@ -31,8 +31,8 @@ int main(int argc, char **argv)
     const LV2_Feature *feats[] = {&fmap, 0};
     static float ctl[NPORT], L[128], R[128];
     static struct { LV2_Atom_Sequence s; char pad[64]; } midi;
-    const char *names[7] = {"Select", "Algorithm", "Knob 1", "Knob 2", "Knob 3", "Knob 4", "Presets"};
-    const int want[7] = {0, 1, 3, 4, 5, 6, 2};         /* FM1P_E_SELECT, K1..K4, ALGO, PRESETS (fm1core.h) */
+    const char *names[8] = {"Select", "Algorithm", "Knob 1", "Knob 2", "Knob 3", "Knob 4", "Presets", "Presets port"};
+    const int want[8] = {0, 1, 3, 4, 5, 6, 2, 2};         /* FM1P_E_SELECT, K1..K4, ALGO, PRESETS (fm1core.h) */
     const LV2_Descriptor *d;
     LV2_Handle h;
     int j, i, bad = 0;
@@ -47,19 +47,25 @@ int main(int argc, char **argv)
     d->connect_port(h, 0, &midi);
     d->connect_port(h, 1, L);
     d->connect_port(h, 2, R);
-    for (i = 3; i < NPORT; i++) { ctl[i] = i >= 5 && i < 11 ? 64.f : 0.f; d->connect_port(h, i, &ctl[i]); }
+    for (i = 3; i < NPORT; i++) { ctl[i] = 0.f; d->connect_port(h, i, &ctl[i]); }
     d->activate(h);
     for (i = 0; i < 1500; i++) {                            /* the core powers on in the worker thread; Presets steps start 3.5 s (device time) later */
         midi.s.atom.size = 8, midi.s.atom.type = map_cb(0, LV2_ATOM__Sequence), midi.s.body.unit = 0, midi.s.body.pad = 0;
         d->run(h, 128), usleep(3000);
     }
     fflush(stdout);
-    for (j = 0; j < 7; j++) {
+    for (j = 0; j < 8; j++) {
         int role = -1;
         FILE *f;
         system("rm -f /tmp/kb/log");
-        if (j < 6) {
-            ctl[5 + j] = ctl[5 + j] + 3.f;                   /* +3 detents on this port only */
+        if (j < 6 || j == 7) {                               /* nudges up on this port only (3; the Presets port 2), put back to 0 after each run as a host does a trigger */
+            int k, port = j < 6 ? 5 + j : 11;
+            for (k = 0; k < (j < 6 ? 3 : 2); k++) {
+                ctl[port] = 1.f;
+                d->run(h, 128);
+                ctl[port] = 0.f;
+                d->run(h, 128);
+            }
         } else {                                             /* Presets: patch 3 through the LV2 state, as a host applies a preset */
             static int fw = 0, pt = 3;
             const LV2_State_Interface *si = (const LV2_State_Interface *)d->extension_data(LV2_STATE__interface);
@@ -79,6 +85,7 @@ int main(int argc, char **argv)
         printf("%s %-9s -> role %d (wanted %d), %d step(s)\n", role == want[j] ? "ok  " : "FAIL", names[j], role, want[j], n);
         bad += role != want[j];
         if (j == 6 && n != 3) { puts("FAIL Presets: +3 must be exactly 3 spaced steps"); bad++; }
+        if (j == 7 && n != 2) { puts("FAIL Presets port: 2 nudges must be exactly 2 steps"); bad++; }
     }
     d->deactivate(h);
     d->cleanup(h);

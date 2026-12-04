@@ -20,7 +20,7 @@
 #include <lv2/midi/midi.h>
 #include <lv2/state/state.h>
 
-#define NPORT 25
+#define NPORT 26
 #define PERIOD 128
 static char *uris[64];
 static LV2_URID map_cb(LV2_URID_Map_Handle h, const char *u)
@@ -168,6 +168,7 @@ int main(int argc, char **argv)
     midi_t = map_cb(0, LV2_MIDI__MidiEvent);
     system("rm -rf out/data");
     setenv("FM1_DATA", "out/data", 1);
+    setenv("FM1_PRESETS_WRITE", "0", 1);                    /* (the bundle here is the source tree: no presets.ttl written into it) */
     t0 = now_s();
     h = d->instantiate(d, rate, "..", feats);               /* the bundle is "..": its cores/ folder */
     CHECK(h != 0, "instantiate at %.0f Hz took %.0f ms", rate, (now_s() - t0) * 1000.0);
@@ -180,7 +181,7 @@ int main(int argc, char **argv)
     d->connect_port(h, 0, &midi);
     d->connect_port(h, 1, L);
     d->connect_port(h, 2, R);
-    for (i = 3; i < NPORT; i++) { ctl[i] = (i == 3) ? 0.7f : (i >= 5 && i < 11) ? 64.f : 0.f; d->connect_port(h, i, &ctl[i]); }
+    for (i = 3; i < NPORT; i++) { ctl[i] = (i == 3) ? 0.7f : 0.f; d->connect_port(h, i, &ctl[i]); }
     total = (long)(24.0 * rate);
     d->activate(h);
     t0 = now_s();
@@ -194,9 +195,9 @@ int main(int argc, char **argv)
         if (step == 2 && t > 5.0) { hs[1] = frame("fw0_note", &nz, &seq); step++; }
         if (step == 3 && t > 5.5) { midi_add(midi_t, 0x80, 60, 0); step++; }
         if (step == 4 && t > 3.5) { ctl[3] = 0.3f; step++; }                              /* Level */
-        if (step == 5 && t > 6.5) { ctl[5] = 66; step++; }                                /* Select +2 */
-        if (step == 6 && t > 7.0) { ctl[11 + 4] = 1; step++; }                            /* Btn EDIT */
-        if (step == 7 && t > 7.3) { ctl[11 + 4] = 0; step++; }
+        if (step == 5 && t > 6.5) { ctl[5] = 1; step++; }                                 /* Select: a nudge up */
+        if (step == 6 && t > 7.0) { ctl[5] = 0; ctl[12 + 4] = 1; step++; }                /* (Select back to 0); Btn EDIT */
+        if (step == 7 && t > 7.3) { ctl[12 + 4] = 0; step++; }
         if (step == 8 && t > 8.5) { hs[2] = frame("fw0_edit", &nz, &seq); CHECK(hs[2] != hs[1], "a button press changes the screen"); step++; }
         if (step == 9 && t > 9.0) {                                                         /* Firmware: the last core by its id, as a preset (LV2 state) */
             static char last_id[64];
@@ -232,6 +233,28 @@ int main(int argc, char **argv)
     CHECK(peak > 0.01 && peak <= 1.0, "audible and not clipping (peak %.3f)", peak);
     CHECK(e_seg[4] > 0.0, "the second firmware sounds with MIDI notes");
     CHECK(fpdbg(2) - u0 < 1000, "few underruns (%d, of which core loads account for the silence)", fpdbg(2) - u0);
+    {   /* banks and presets made at load: the same text as gen_ttl.py's, written only when it changes */
+        struct stat st0, st1;
+        int r;
+        unsetenv("FM1_PRESETS_WRITE");
+        setenv("FM1_BUNDLE", "out/bundle", 1);
+        r = system("rm -rf out/bundle out/ref && mkdir -p out/bundle out/ref && python3 ../gen_ttl.py out/bundle/fm1player.ttl ../cores >/dev/null"
+                   " && cp out/bundle/presets.ttl out/ref/");
+        CHECK(r == 0, "gen_ttl.py made a bundle's presets.ttl and patches.txt");
+        stat("out/bundle/presets.ttl", &st0);
+        CHECK(fpdbg(5) == 0, "presets.ttl from gen_ttl.py is the one the plugin makes: not written again");
+        stat("out/bundle/presets.ttl", &st1);
+        CHECK(st0.st_mtim.tv_sec == st1.st_mtim.tv_sec && st0.st_mtim.tv_nsec == st1.st_mtim.tv_nsec, "its modification time is kept");
+        r = system("sed -i '$d' out/bundle/presets.ttl");                     /* (a core list that changed: another text) */
+        CHECK(fpdbg(5) == 1, "a presets.ttl that differs is written again");
+        CHECK(system("cmp -s out/bundle/presets.ttl out/ref/presets.ttl") == 0, "... with the same text as gen_ttl.py");
+        r = system("rm out/bundle/patches.txt");
+        CHECK(fpdbg(5) == 1 && system("grep -q 'rdfs:label \"Step 15\"' out/bundle/presets.ttl") == 0,
+              "without patches.txt each firmware gets 16 presets 'Step NN'");
+        setenv("FM1_PRESETS_WRITE", "0", 1);
+        CHECK(fpdbg(5) == -1, "FM1_PRESETS_WRITE=0 turns it off");
+        (void)r;
+    }
     d->deactivate(h);
     d->cleanup(h);
     { char p[64]; snprintf(p, sizeof p, "/dev/shm/fm1player_%d", (int)getpid()); CHECK(access(p, F_OK) != 0, "shared memory removed at cleanup"); }
