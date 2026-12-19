@@ -12,3 +12,4 @@
 __pycache__/
 /test/out/
 test/test_knobs
+test/test_knob_ranges

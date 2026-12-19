@@ -14,6 +14,7 @@
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <string.h>
 #include <stdint.h>
 #include <math.h>
@@ -42,18 +43,36 @@ enum {
     P_MIDI = 0, P_OUT_L, P_OUT_R,
     C_LEVEL,                                            /* the MASTER pot, 0..1 */
     C_NOTES,                                            /* 0: MIDI goes to the firmware's own MIDI input; 1: notes 53..79 are the panel's keys */
-    C_ENC0,                                             /* 6 endless knobs, as relative ports: SELECT ALGORITHM K1..K4 (fp_enc_role maps them) */
-    C_BTN0 = C_ENC0 + 6,                                /* 14 buttons, a rising edge presses */
-    FP_NPORT = C_BTN0 + FM1P_NB
+    C_ENC0,                                             /* 7 endless knobs, as nudge ports: SELECT ALGORITHM K1..K4 PRESETS (fp_enc_role maps them) */
+    C_BTN0 = C_ENC0 + 7,                                /* 14 buttons, a rising edge presses */
+    C_SET0 = C_BTN0 + FM1P_NB,                          /* 7 knob sets: an absolute value for what the knob turns now (see fp_kn_*) */
+    O_VAL0 = C_SET0 + 7,                                /* 7 outputs: the value of what each knob turns now */
+    O_MIN0 = O_VAL0 + 7,                                /* 7 outputs: its minimum */
+    O_MAX0 = O_MIN0 + 7,                                /* 7 outputs: its maximum (min == max: no value, the knob only nudges) */
+    FP_NPORT = O_MAX0 + 7
 };
-#define FP_NCTL (FP_NPORT - C_LEVEL)
+#define FP_NCTL (O_VAL0 - C_LEVEL)                      /* the control inputs */
+#define FP_NOUT (FP_NPORT - O_VAL0)                     /* the control outputs */
 /* The firmware and the patch are not ports: a bank/preset (LV2 state) sets them, see fp_state_save/fp_state_restore. */
-static const uint8_t fp_enc_role[6] = {FM1P_E_SELECT, FM1P_E_ALGO, FM1P_E_K1, FM1P_E_K2, FM1P_E_K3, FM1P_E_K4};   /* Zynthian shows 4 controls a page: Level, Notes, Select, Algorithm; then the 4 knobs */
+/* A knob port is a nudge: -1 / 0 / +1 (lv2:integer, pprops:trigger, default 0). Each change of the port to -1 or +1 turns
+ * the knob one detent that way (+1 = clockwise); 0 does nothing. A host resets a trigger port to its default (0) after
+ * the run() that saw it, so every nudge is a change; a host that does not reset it still gets a change of direction. */
+static const uint8_t fp_enc_role[7] = {FM1P_E_SELECT, FM1P_E_ALGO, FM1P_E_K1, FM1P_E_K2, FM1P_E_K3, FM1P_E_K4, FM1P_E_PRESETS};   /* Zynthian shows 4 controls a page: Level, Notes, Select, Algorithm; then the 4 knobs */
+/* What each knob turns now, for a host that shows it as a value with a range (an APC40 knob, the Zynthian encoders): the
+ * <knob>_val / _min / _max outputs. The worker fills them from the core's knob_target() (ChoralRoot, Felucca: a parameter
+ * of the screen showing now, with its range) and, for Presets, from the patch list of patches.txt (0 .. count - 1, the
+ * patch the plugin has stepped to). min == max (0, 0): nothing to show (a navigation knob, or a core that reports none):
+ * the knob is only a nudge. A <knob>_set input (a trigger resting at FP_SET_REST) writes an absolute value: the
+ * parameter's own set() (the firmware's panel path), or the Presets steps to that patch. */
+#define FP_SET_REST (-100000.0f)
+static volatile int32_t fp_kn_val[7], fp_kn_min[7], fp_kn_max[7];
+static int fp_core_npatch[FP_MAXCORES], fp_core_poff[FP_MAXCORES];   /* each core's patch list (patches.txt), 0: unknown */
+static char *fp_core_pnames[FP_MAXCORES];                /* its patch names, "name|name|..." (patches.txt), or 0 */
 
 /* ---------------------------------------------------- host -> worker queue --- */
 typedef struct { uint8_t kind; uint8_t a; int32_t v; } fp_cmd_t;
-enum { K_MIDI, K_ENC, K_BTN, K_MASTER, K_KEY, K_ALLOFF };
-#define CQ 1024u
+enum { K_MIDI, K_ENC, K_BTN, K_MASTER, K_KEY, K_ALLOFF, K_SET };
+#define CQ 32768u                                     /* (a whole SysEx memory dump: 56 KB = ~19k USB-MIDI packets) */
 #define FP_STEP_MS 30u                                   /* device ms between track steps, and the default for a firmware not listed in fp_start */
 static fp_cmd_t fp_q[CQ];
 static uint32_t fp_qw, fp_qr;                            /* single producer (audio), single consumer (worker) */
@@ -128,10 +147,202 @@ static void fp_scan(const char *bundle)
     }
 }
 
+/* ------------------------------------------------- banks and presets, at load --- */
+/* The banks (one per firmware) and presets (one per patch) the host offers are in <bundle>/presets.ttl. At load the plugin
+ * makes that file again for the cores it found, from <bundle>/patches.txt (the labels gen_ttl.py knows; a firmware not in
+ * it gets a bank named after its id and FP_DEFAULT_PRESETS presets "Step NN"), so adding or removing a core changes the
+ * banks with no rebuild. The file is written only when its text changes (to a temporary file, then renamed), so its
+ * modification time tells a host that caches presets (zynthian) when to read it again. The text is the same as
+ * gen_ttl.py's presets_ttl(); FM1_PRESETS_WRITE=0 turns this off. */
+#define FP_DEFAULT_PRESETS 16
+typedef struct { char *s; size_t n, cap; int bad; } fp_buf_t;
+static void fp_buf_put(fp_buf_t *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void fp_buf_put(fp_buf_t *b, const char *fmt, ...)
+{
+    va_list ap;
+    int k;
+    if (b->bad)
+        return;
+    for (;;) {
+        va_start(ap, fmt);
+        k = vsnprintf(b->s ? b->s + b->n : 0, b->s ? b->cap - b->n : 0, fmt, ap);
+        va_end(ap);
+        if (k < 0) { b->bad = 1; return; }
+        if (b->s && b->n + (size_t)k < b->cap) { b->n += (size_t)k; return; }
+        {
+            size_t cap = (b->cap ? b->cap * 2 : 65536) + (size_t)k;
+            char *t = realloc(b->s, cap);
+            if (!t) { b->bad = 1; return; }
+            b->s = t;
+            b->cap = cap;
+        }
+    }
+}
+static void fp_buf_str(fp_buf_t *b, const char *t, size_t n)  /* a Turtle string's text: " and \ escaped */
+{
+    size_t i;
+    for (i = 0; i < n; i++)
+        fp_buf_put(b, (t[i] == '"' || t[i] == '\\') ? "\\%c" : "%c", t[i]);
+}
+static char *fp_read_file(const char *path, size_t *len)
+{
+    FILE *f = fopen(path, "rb");
+    char *s = 0;
+    long n;
+    if (!f)
+        return 0;
+    if (fseek(f, 0, SEEK_END) == 0 && (n = ftell(f)) >= 0 && fseek(f, 0, SEEK_SET) == 0 && (s = malloc((size_t)n + 1))) {
+        if (fread(s, 1, (size_t)n, f) != (size_t)n) { free(s); s = 0; }
+        else { s[n] = 0; if (len) *len = (size_t)n; }
+    }
+    fclose(f);
+    return s;
+}
+/* The line of patches.txt for id (id TAB bank TAB offset TAB labels|...), or 0 */
+static const char *fp_catalog_line(const char *cat, const char *id)
+{
+    size_t l = strlen(id);
+    const char *p = cat;
+    while (p && *p) {
+        if (*p != '#' && !strncmp(p, id, l) && p[l] == '\t')
+            return p;
+        p = strchr(p, '\n');
+        if (p) p++;
+    }
+    return 0;
+}
+static char *fp_presets_text(const char *cat, size_t *len)
+{
+    static const char plug[] = "<urn:fm1player:lv2>";
+    fp_buf_t b = {0, 0, 0, 0};
+    int fi, k;
+    fp_buf_put(&b, "@prefix lv2:   <http://lv2plug.in/ns/lv2core#> .\n@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .\n"
+                   "@prefix pset:  <http://lv2plug.in/ns/ext/presets#> .\n@prefix state: <http://lv2plug.in/ns/ext/state#> .\n");
+    for (fi = 0; fi < fp_ncores; fi++) {
+        const char *id = fp_core_id[fi], *line = cat ? fp_catalog_line(cat, id) : 0;
+        const char *name = id, *labs = 0, *t1, *t2, *t3, *end;
+        size_t name_n = strlen(id);
+        int offset = 0;
+        if (line && (t1 = strchr(line, '\t')) && (t2 = strchr(t1 + 1, '\t')) && (t3 = strchr(t2 + 1, '\t'))) {
+            end = strchr(t3 + 1, '\n');
+            if (!end) end = t3 + 1 + strlen(t3 + 1);
+            name = t1 + 1; name_n = (size_t)(t2 - name);
+            offset = atoi(t2 + 1);
+            labs = t3 + 1;
+        } else {
+            end = 0;
+        }
+        fp_buf_put(&b, "\n<urn:fm1player:bank:%s> a pset:Bank ; lv2:appliesTo %s ; rdfs:label \"", id, plug);
+        fp_buf_str(&b, name, name_n);
+        fp_buf_put(&b, "\" .\n");
+        for (k = 0; labs ? labs < end : k < FP_DEFAULT_PRESETS; k++) {
+            const char *lab = labs, *bar;
+            size_t lab_n;
+            char step[16];
+            if (labs) {
+                bar = memchr(labs, '|', (size_t)(end - labs));
+                lab_n = (size_t)((bar ? bar : end) - labs);
+                labs = bar ? bar + 1 : end;
+            } else {
+                lab_n = (size_t)snprintf(step, sizeof step, "Step %02d", k);
+                lab = step;
+            }
+            fp_buf_put(&b, "<urn:fm1player:preset:%s:%03d> a pset:Preset ; lv2:appliesTo %s ; pset:bank <urn:fm1player:bank:%s> ; rdfs:label \"",
+                       id, k, plug, id);
+            fp_buf_str(&b, lab, lab_n);
+            fp_buf_put(&b, "\" ;\n    state:state [ <urn:fm1player:lv2#firmware_id> \"%s\" ; <urn:fm1player:lv2#firmware> %d ; <urn:fm1player:lv2#patch> %d ] .\n",
+                       id, fi, k + offset);
+        }
+    }
+    if (b.bad) {
+        free(b.s);
+        return 0;
+    }
+    *len = b.n;
+    return b.s;
+}
+/* Each core's patch list from patches.txt: how many patches and the Presets value of the first (the Presets knob's range,
+ * see fp_kn_val). A core not in it: 0 (its "Step NN" presets are steps, not a known list). */
+static void fp_patch_counts(const char *bundle)
+{
+    char path[700];
+    char *cat;
+    int fi;
+    snprintf(path, sizeof path, "%s/patches.txt", bundle);
+    cat = fp_read_file(path, 0);
+    for (fi = 0; fi < fp_ncores; fi++) {
+        const char *line = cat ? fp_catalog_line(cat, fp_core_id[fi]) : 0, *t1, *t2, *t3, *q;
+        fp_core_npatch[fi] = fp_core_poff[fi] = 0;
+        free(fp_core_pnames[fi]);
+        fp_core_pnames[fi] = 0;
+        if (line && (t1 = strchr(line, '\t')) && (t2 = strchr(t1 + 1, '\t')) && (t3 = strchr(t2 + 1, '\t'))) {
+            int n = 1;
+            fp_core_poff[fi] = atoi(t2 + 1);
+            for (q = t3 + 1; *q && *q != '\n'; q++)
+                n += *q == '|';
+            fp_core_npatch[fi] = *(t3 + 1) && *(t3 + 1) != '\n' ? n : 0;
+            if (fp_core_npatch[fi])
+                fp_core_pnames[fi] = strndup(t3 + 1, (size_t)(q - (t3 + 1)));
+        }
+    }
+    free(cat);
+}
+
+/* returns 1: written, 0: already up to date, -1: not written (no cores, turned off or an error) */
+static int fp_presets_write(const char *bundle)
+{
+    const char *env = getenv("FM1_PRESETS_WRITE");
+    char path[700], tmp[720];
+    char *cat, *text, *old;
+    size_t n = 0, on = 0;
+    int ret = -1;
+    if (!fp_ncores || (env && !strcmp(env, "0")))
+        return -1;
+    snprintf(path, sizeof path, "%s/patches.txt", bundle);
+    cat = fp_read_file(path, 0);
+    text = fp_presets_text(cat, &n);
+    free(cat);
+    if (!text)
+        return -1;
+    snprintf(path, sizeof path, "%s/presets.ttl", bundle);
+    old = fp_read_file(path, &on);
+    if (old && on == n && !memcmp(old, text, n)) {
+        ret = 0;
+    } else {
+        FILE *f;
+        snprintf(tmp, sizeof tmp, "%s.%d.tmp", path, (int)getpid());
+        if ((f = fopen(tmp, "wb"))) {
+            int ok = fwrite(text, 1, n, f) == n;
+            ok = !fclose(f) && ok;
+            if (ok && !rename(tmp, path)) {
+                ret = 1;
+                fprintf(stderr, "fm1player: wrote %s for the %d firmware(s) found\n", path, fp_ncores);
+            } else {
+                unlink(tmp);
+            }
+        }
+        if (ret < 0)
+            fprintf(stderr, "fm1player: could not write %s (%s): the banks are as they were\n", path, strerror(errno));
+    }
+    free(old);
+    free(text);
+    return ret;
+}
+
 /* -------------------------------------------------------- shared-memory screen --- */
 #define SHM_MAGIC 0x31504D46u                            /* "FMP1" little endian */
 #define SHM_HDR 32u
-#define SHM_SIZE (SHM_HDR + 240u * 240u * 3u)
+/* After the frame, what each knob sets and what its values show (the widget gives them to the host's controllers as
+ * name and labels): a header (u32 magic "FMLB", u32 knobs, u32 labels a knob at most, u32 bytes a label), then per knob
+ * (port order, fp_enc_role): u32 seq (odd while written), i32 min, i32 max, u32 count (max - min + 1, or 0: none), the
+ * parameter's name (LBL_LEN bytes, NUL-terminated; empty: none), then count NUL-terminated labels of LBL_LEN bytes, the
+ * label of min first. */
+#define LBL_MAGIC 0x424C4D46u                            /* "FMLB" little endian */
+#define LBL_MAX 256u                                     /* a knob with more values gets none (its number is shown) */
+#define LBL_LEN 24u
+#define LBL_OFF (SHM_HDR + 240u * 240u * 3u)
+#define LBL_KNOB (16u + LBL_LEN + LBL_MAX * LBL_LEN)
+#define SHM_SIZE (LBL_OFF + 16u + 7u * LBL_KNOB)
 static uint8_t *fp_shm;
 static char fp_shm_path[64];
 
@@ -152,6 +363,11 @@ static void fp_shm_open(void)
             ((uint16_t *)m)[6] = 240;
             ((uint16_t *)m)[7] = 240;
             h[4] = 1;                                    /* format 1 = RGB888 */
+            h = (uint32_t *)((uint8_t *)m + LBL_OFF);
+            h[0] = LBL_MAGIC;
+            h[1] = 7;
+            h[2] = LBL_MAX;
+            h[3] = LBL_LEN;
             fp_shm = (uint8_t *)m;
         }
     }
@@ -365,12 +581,13 @@ static int fp_dev_open(fp_dev_t *d, int idx)
     return 1;
 }
 
-static void fp_do(fp_dev_t *d, const fp_cmd_t *c)
+static int fp_do(fp_dev_t *d, const fp_cmd_t *c)    /* 0: the core has no room now, offer it again */
 {
     fm1panel_t *p = d->c->panel;
     switch (c->kind) {
     case K_MIDI:
-        d->c->midi_in((uint32_t)c->v);
+        if (d->c->midi_in((uint32_t)c->v) == 0)
+            return 0;
         break;
     case K_ENC:
         if (d->tracks > 1 && c->a == FM1P_E_ALGO)
@@ -408,6 +625,119 @@ static void fp_do(fp_dev_t *d, const fp_cmd_t *c)
         d->keys_held = 0;
         p->keys = 0;
         break;
+    case K_SET:                                          /* a = knob port index 0..6, v = the value */
+        if (c->a < 7u && d->c->knob_target && d->c->params) {
+            const fm1param_t *pr;
+            int32_t t, v = c->v;
+            if (d->c->param_epoch)
+                d->c->param_epoch();
+            t = d->c->knob_target(fp_enc_role[c->a]);
+            if (t < 0 || (uint32_t)t >= d->c->nparams || !(pr = &d->c->params[t])->set)
+                break;                                   /* (the screen changed: nothing there now) */
+            v = v < pr->min ? pr->min : v > pr->max ? pr->max : v;
+            pr->set(v);
+            fp_kn_val[c->a] = pr->get ? pr->get() : v;
+        }
+        break;
+    }
+    return 1;
+}
+
+/* A knob's labels (see LBL_OFF): the parameter's own text() of each value, or the patch names of patches.txt */
+static void fp_labels_write(int k, int32_t mn, int32_t mx, const fm1param_t *pr, const char *names)
+{
+    uint8_t *b;
+    volatile uint32_t *sq;
+    uint32_t seq, n = 0, i;
+    if (!fp_shm)
+        return;
+    b = fp_shm + LBL_OFF + 16u + (uint32_t)k * LBL_KNOB;
+    sq = (volatile uint32_t *)b;
+    seq = *sq;
+    __atomic_store_n(sq, seq | 1u, __ATOMIC_RELEASE);    /* odd: writing */
+    if (mx >= mn && (uint32_t)(mx - mn) < LBL_MAX && ((pr && pr->text) || names))
+        n = (uint32_t)(mx - mn) + 1u;
+    for (i = 0; i < n; i++) {
+        char *o = (char *)b + 16u + LBL_LEN + i * LBL_LEN;
+        if (pr) {
+            o[0] = 0;
+            pr->text(mn + (int32_t)i, o, LBL_LEN);
+        } else {
+            const char *e = names ? strchr(names, '|') : 0;
+            size_t l = names ? (e ? (size_t)(e - names) : strlen(names)) : 0;
+            l = l < LBL_LEN - 1u ? l : LBL_LEN - 1u;
+            memcpy(o, names ? names : "", l);
+            names = e ? e + 1 : 0;
+            o += l;
+        }
+        o[pr ? LBL_LEN - 1u : 0] = 0;
+    }
+    memset(b + 16, 0, LBL_LEN);
+    if (pr && pr->name)
+        strncpy((char *)b + 16, pr->name, LBL_LEN - 1u);
+    memcpy(b + 4, &mn, 4);
+    memcpy(b + 8, &mx, 4);
+    memcpy(b + 12, &n, 4);
+    __atomic_store_n(sq, (seq | 1u) + 1u, __ATOMIC_RELEASE);
+}
+
+/* What each knob turns now (the worker, a few times a second of device time): see fp_kn_val. The labels are written again
+ * when what the knob sets changes (its parameter, range, the core's epoch or core), or when the current value's text no
+ * longer matches the one written (a text that follows other settings). */
+static void fp_knobs_update(const fp_dev_t *d)
+{
+    static struct { int32_t t, mn, mx, core; uint32_t epoch; } last[7];
+    static int ready;
+    const fm1core_t *c = d->c;
+    int k, np = fp_loaded >= 0 ? fp_core_npatch[fp_loaded] : 0;
+    uint32_t epoch = 0;
+    if (!ready) {
+        for (k = 0; k < 7; k++)
+            last[k].t = -3;
+        ready = 1;
+    }
+    if (c && c->param_epoch)
+        epoch = c->param_epoch();
+    for (k = 0; k < 7; k++) {
+        int32_t mn = 0, mx = 0, v = 0, t = -1;
+        const uint8_t role = fp_enc_role[k];
+        const fm1param_t *pr = 0;
+        if (role == FM1P_E_PRESETS && np > 0) {
+            mx = np - 1;
+            v = fp_preset_want - fp_core_poff[fp_loaded];
+            v = v < 0 ? 0 : v > mx ? mx : v;
+            t = -2;
+        } else if (c && c->knob_target && c->params && (t = c->knob_target(role)) >= 0 && (uint32_t)t < c->nparams
+                   && c->params[t].max > c->params[t].min) {
+            pr = &c->params[t];
+            mn = pr->min;
+            mx = pr->max;
+            v = pr->get ? pr->get() : pr->def;
+        } else
+            t = -1;
+        fp_kn_min[k] = mn;
+        fp_kn_max[k] = mx;
+        fp_kn_val[k] = v;
+        if (fp_shm) {
+            int stale = last[k].t != t || last[k].mn != mn || last[k].mx != mx || last[k].core != fp_loaded
+                        || last[k].epoch != epoch;
+            if (!stale && pr && pr->text && (uint32_t)(v - mn) < LBL_MAX) {
+                char now[LBL_LEN];
+                now[0] = 0;
+                pr->text(v, now, LBL_LEN);
+                now[LBL_LEN - 1u] = 0;
+                stale = strcmp(now, (const char *)fp_shm + LBL_OFF + 16u + (uint32_t)k * LBL_KNOB + 16u + LBL_LEN
+                                    + (uint32_t)(v - mn) * LBL_LEN) != 0;
+            }
+            if (stale) {
+                fp_labels_write(k, mn, mx, pr, t == -2 ? fp_core_pnames[fp_loaded] : 0);
+                last[k].t = t;
+                last[k].mn = mn;
+                last[k].mx = mx;
+                last[k].core = fp_loaded;
+                last[k].epoch = epoch;
+            }
+        }
     }
 }
 
@@ -497,7 +827,8 @@ static void *fp_worker(void *arg)
             uint32_t i;
             while (__atomic_load_n(&fp_qr, __ATOMIC_RELAXED) != __atomic_load_n(&fp_qw, __ATOMIC_ACQUIRE)) {
                 uint32_t r = __atomic_load_n(&fp_qr, __ATOMIC_RELAXED);
-                fp_do(&d, &fp_q[r % CQ]);
+                if (!fp_do(&d, &fp_q[r % CQ]))
+                    break;                               /* (the core is full: run it, then offer the rest again) */
                 __atomic_store_n(&fp_qr, r + 1u, __ATOMIC_RELEASE);
             }
             if (d.btn_held) {
@@ -512,6 +843,7 @@ static void *fp_worker(void *arg)
             if (d.ms - last_pub >= 16u) {
                 last_pub = d.ms;
                 fp_publish(d.c, d.ms, 0);
+                fp_knobs_update(&d);
             }
             if (d.ms - last_chk >= 2000u) {              /* sounds / settings the firmware saved: keep them */
                 last_chk = d.ms;
@@ -543,6 +875,7 @@ typedef struct {
     const LV2_Atom_Sequence *in;
     float *out[2];
     const float *cp[FP_NCTL];
+    float *op[FP_NOUT];
     float last[FP_NCTL];
     int have_last;
     double ratio;                                        /* source frames per output frame (44100 / host rate) */
@@ -569,8 +902,21 @@ static void fp_midi(fp_t *z, const uint8_t *m, uint32_t sz)
 {
     uint32_t st, d1, d2, cin;
     int notes_as_keys = z->cp[C_NOTES - C_LEVEL] && *z->cp[C_NOTES - C_LEVEL] >= 0.5f;
+    if (sz >= 2 && m[0] == 0xF0u) {                      /* SysEx: as USB-MIDI packets, CIN 4 (3 bytes, more follow), 5/6/7 (ends with 1/2/3) */
+        uint32_t i = 0;
+        while (i < sz) {
+            uint32_t n = sz - i >= 3u ? 3u : sz - i, pkt = 0, j;
+            const int last = i + n >= sz;
+            for (j = 0; j < n; j++)
+                pkt |= (uint32_t)m[i + j] << (8u * (j + 1u));
+            pkt |= last ? 4u + n : 4u;
+            fp_push(K_MIDI, 0, (int32_t)pkt);
+            i += n;
+        }
+        return;
+    }
     if (sz < 1 || m[0] < 0x80u || m[0] >= 0xF0u)
-        return;                                          /* channel messages only (SysEx / clock are not passed) */
+        return;                                          /* channel messages and SysEx only (clock etc. are not passed) */
     st = m[0];
     d1 = sz > 1 ? m[1] & 0x7Fu : 0;
     d2 = sz > 2 ? m[2] & 0x7Fu : 0;
@@ -611,6 +957,8 @@ static LV2_Handle fp_instantiate(const LV2_Descriptor *d, double rate, const cha
     fp_scan(z->bundle);
     if (!fp_ncores)
         fprintf(stderr, "fm1player: no *.fm1core in $FM1_CORES, %s/cores or ~/.fm1player/cores: silent\n", z->bundle);
+    fp_presets_write(z->bundle);                         /* (the banks follow the cores found) */
+    fp_patch_counts(z->bundle);
     z->midi_ev = z->map->map(z->map->handle, LV2_MIDI__MidiEvent);
     z->k_fw = z->map->map(z->map->handle, FP_URI "#firmware");
     z->k_fw_id = z->map->map(z->map->handle, FP_URI "#firmware_id");
@@ -632,8 +980,10 @@ static void fp_connect(LV2_Handle h, uint32_t port, void *data)
         z->out[0] = (float *)data;
     else if (port == P_OUT_R)
         z->out[1] = (float *)data;
-    else if (port >= C_LEVEL && port < FP_NPORT)
+    else if (port >= C_LEVEL && port < O_VAL0)
         z->cp[port - C_LEVEL] = (const float *)data;
+    else if (port >= O_VAL0 && port < FP_NPORT)
+        z->op[port - O_VAL0] = (float *)data;
 }
 static void fp_activate(LV2_Handle h)
 {
@@ -673,11 +1023,30 @@ static void fp_controls(fp_t *z)
         } else if (i == C_NOTES - C_LEVEL) {
             if (z->have_last && v < 0.5f && z->last[i] >= 0.5f)
                 fp_push(K_ALLOFF, 0, 0);
-        } else if (i >= C_ENC0 - C_LEVEL && i < C_BTN0 - C_LEVEL) {   /* a knob: the change, in detents */
-            if (z->have_last && v != z->last[i]) {
-                int32_t dt = (int32_t)lrintf(v - z->last[i]);
-                if (dt)
-                    fp_push(K_ENC, fp_enc_role[i - (C_ENC0 - C_LEVEL)], dt);
+        } else if (i >= C_ENC0 - C_LEVEL && i < C_BTN0 - C_LEVEL) {   /* a knob: a nudge of one detent, see fp_enc_role */
+            int dir = v >= 0.5f ? 1 : v <= -0.5f ? -1 : 0;
+            if (z->have_last && dir && v != z->last[i]) {
+                uint8_t role = fp_enc_role[i - (C_ENC0 - C_LEVEL)];
+                if (role == FM1P_E_PRESETS) {                /* (paced and counted by fp_run_ms, so a preset saved later recalls it) */
+                    int32_t pw = fp_preset_want + dir;
+                    fp_preset_want = pw < 0 ? 0 : pw;
+                } else {
+                    fp_push(K_ENC, role, dir);
+                }
+            }
+        } else if (i >= C_SET0 - C_LEVEL) {              /* a knob set: an absolute value, see fp_kn_val */
+            if (z->have_last && v != z->last[i] && v > FP_SET_REST + 0.5f) {
+                const int k = i - (C_SET0 - C_LEVEL);
+                const int32_t iv = (int32_t)lrintf(v);
+                const int fl = fp_loaded, np = fl >= 0 ? fp_core_npatch[fl] : 0;
+                if (fp_enc_role[k] == FM1P_E_PRESETS) {
+                    if (np > 0) {                        /* (the worker steps the Presets knob there, see fp_run_ms) */
+                        fp_preset_want = (iv < 0 ? 0 : iv >= np ? np - 1 : iv) + fp_core_poff[fl];
+                        fp_kn_val[k] = iv < 0 ? 0 : iv >= np ? np - 1 : iv;
+                    }
+                } else {
+                    fp_push(K_SET, (uint8_t)k, iv);
+                }
             }
         } else if (z->have_last && v >= 0.5f && z->last[i] < 0.5f) {
             fp_push(K_BTN, (uint8_t)(i - (C_BTN0 - C_LEVEL)), 0);     /* a button: rising edge */
@@ -693,7 +1062,13 @@ static void fp_run_cb(LV2_Handle h, uint32_t n)
 {
     fp_t *z = (fp_t *)h;
     uint32_t o;
+    int k;
     fp_controls(z);
+    for (k = 0; k < 7; k++) {                            /* what each knob turns now (fp_knobs_update) */
+        if (z->op[k]) *z->op[k] = (float)fp_kn_val[k];
+        if (z->op[7 + k]) *z->op[7 + k] = (float)fp_kn_min[k];
+        if (z->op[14 + k]) *z->op[14 + k] = (float)fp_kn_max[k];
+    }
     if (z->in) {
         LV2_ATOM_SEQUENCE_FOREACH(z->in, ev)
         {
@@ -813,5 +1188,6 @@ LV2_SYMBOL_EXPORT int fm1player_debug(int what)
     if (what == 2) return (int)fp_underruns;
     if (what == 3) return fp_loaded;
     if (what == 4) return fp_ncores;
+    if (what == 5) { const char *b = getenv("FM1_BUNDLE"); return fp_presets_write(b ? b : ".."); }
     return -999;
 }
