@@ -66,6 +66,8 @@ static const uint8_t fp_enc_role[7] = {FM1P_E_SELECT, FM1P_E_ALGO, FM1P_E_K1, FM
  * parameter's own set() (the firmware's panel path), or the Presets steps to that patch. */
 #define FP_SET_REST (-100000.0f)
 static volatile int32_t fp_kn_val[7], fp_kn_min[7], fp_kn_max[7];
+static int32_t fp_kn_fb[7]; /* 0..127 fallback when core lacks knob_target/params */
+static int32_t fp_kn_fb_sent[7]; /* last 0..127 value converted into panel enc steps */
 static int fp_core_npatch[FP_MAXCORES], fp_core_poff[FP_MAXCORES];   /* each core's patch list (patches.txt), 0: unknown */
 static char *fp_core_pnames[FP_MAXCORES];                /* its patch names, "name|name|..." (patches.txt), or 0 */
 
@@ -97,6 +99,7 @@ static volatile int fp_stop;
 static pthread_t fp_thr;
 static int fp_run_flag, fp_instances;
 static volatile int fp_preset_want;                      /* the patch's number = steps from power-on (set by the preset state) */
+static volatile int fp_state_patch_pending;              /* 1 when fp_state_restore explicitly set fp_preset_want */
 static volatile int fp_want = -1;                        /* the firmware: index into the sorted list of *.fm1core files (set by the preset state), -1: not yet */
 
 /* ------------------------------------------------------------ core list --- */
@@ -493,15 +496,8 @@ static int fp_core_info(const char *id, int *start, int *tracks, uint32_t *step_
 static void fp_pos_path(const fp_dev_t *d, char *out, size_t n) { snprintf(out, n, "%s.pos", d->flash_path); }
 static void fp_pos_save(const fp_dev_t *d)
 {
-    char p[900];
-    FILE *f;
-    if (!d->keeps_patch)
-        return;
-    fp_pos_path(d, p, sizeof p);
-    if ((f = fopen(p, "w"))) {
-        fprintf(f, "%d\n", (int)d->preset_at);
-        fclose(f);
-    }
+    (void)d;
+    /* Disabled: persisted .pos step counts caused drift across core switches. */
 }
 
 static int fp_master = 716;                              /* the last Level, re-applied to each core as it boots */
@@ -514,7 +510,7 @@ static void fp_dev_close(fp_dev_t *d)
         if (d->c->shutdown)
             d->c->shutdown();                            /* (the flash as the emulator's exit would leave it) */
         if (d->c->flash_dirty && d->c->flash_dirty() != d->saved_dirty) {
-            fp_flash_save(d->c, d->flash_path);
+            /* Disabled: avoid baking patch drift into flash.bin across reloads. */
             fp_pos_save(d);
         }
     }
@@ -556,9 +552,7 @@ static int fp_dev_open(fp_dev_t *d, int idx)
         FILE *pf;
         fp_pos_path(d, p, sizeof p);
         if ((pf = fopen(p, "r"))) {
-            int v;
-            if (fscanf(pf, "%d", &v) == 1 && v >= 0 && v < 1000)
-                d->preset_at = v;
+            /* Ignore persisted .pos step counts to prevent re-injecting drift; use core start + fp_preset_want sync. */
             fclose(pf);
         }
     }
@@ -577,8 +571,33 @@ static int fp_dev_open(fp_dev_t *d, int idx)
     d->c->panel->master = fp_master;
     d->c->init(0);
     d->saved_dirty = d->c->flash_dirty ? d->c->flash_dirty() : 0;
+    if (fp_state_patch_pending) {
+        fp_state_patch_pending = 0;
+        if (fp_preset_want < 0)
+            fp_preset_want = 0;
+    } else {
+        fp_preset_want = d->preset_at;
+    }
+    memset(fp_kn_fb, 0, sizeof fp_kn_fb);
+    memset(fp_kn_fb_sent, 0, sizeof fp_kn_fb_sent);
     fp_loaded = idx;
     return 1;
+}
+
+static void fp_fb_step_panel(fp_dev_t *d, uint8_t k, int32_t fv)
+{
+    uint8_t role = fp_enc_role[k];
+    int32_t delta = fv - fp_kn_fb_sent[k];
+    fm1panel_t *p = d->c ? d->c->panel : 0;
+    if (delta > 16) delta = 16;
+    if (delta < -16) delta = -16;
+    fp_kn_fb_sent[k] = fv;
+    if (p && role < FM1P_NE - 1 && delta != 0) {
+        if (d->tracks > 1 && role == FM1P_E_ALGO)
+            d->track_pending += delta;
+        else
+            p->enc[p->enc_id[role]] += delta * p->enc_dir[role];
+    }
 }
 
 static int fp_do(fp_dev_t *d, const fp_cmd_t *c)    /* 0: the core has no room now, offer it again */
@@ -632,11 +651,23 @@ static int fp_do(fp_dev_t *d, const fp_cmd_t *c)    /* 0: the core has no room n
             if (d->c->param_epoch)
                 d->c->param_epoch();
             t = d->c->knob_target(fp_enc_role[c->a]);
-            if (t < 0 || (uint32_t)t >= d->c->nparams || !(pr = &d->c->params[t])->set)
+            if (t < 0 || (uint32_t)t >= d->c->nparams || !(pr = &d->c->params[t])->set) {
+                if (fp_enc_role[c->a] != FM1P_E_PRESETS) {
+                    int32_t fv = v < 0 ? 0 : v > 127 ? 127 : v;
+                    fp_kn_fb[c->a] = fv;
+                    fp_kn_val[c->a] = fv;
+                    fp_fb_step_panel(d, c->a, fv);
+                }
                 break;                                   /* (the screen changed: nothing there now) */
+            }
             v = v < pr->min ? pr->min : v > pr->max ? pr->max : v;
             pr->set(v);
             fp_kn_val[c->a] = pr->get ? pr->get() : v;
+        } else if (c->a < 7u && fp_enc_role[c->a] != FM1P_E_PRESETS) {
+            int32_t fv = c->v < 0 ? 0 : c->v > 127 ? 127 : c->v;
+            fp_kn_fb[c->a] = fv;
+            fp_kn_val[c->a] = fv;
+                    fp_fb_step_panel(d, c->a, fv);
         }
         break;
     }
@@ -713,6 +744,11 @@ static void fp_knobs_update(const fp_dev_t *d)
             mn = pr->min;
             mx = pr->max;
             v = pr->get ? pr->get() : pr->def;
+        } else if (role != FM1P_E_PRESETS) {
+            mn = 0;
+            mx = 127;
+            v = fp_kn_fb[k];
+            t = -3;
         } else
             t = -1;
         fp_kn_min[k] = mn;
@@ -849,8 +885,7 @@ static void *fp_worker(void *arg)
                 last_chk = d.ms;
                 if (d.c->flash_dirty && d.c->flash_dirty() != d.saved_dirty) {
                     d.saved_dirty = d.c->flash_dirty();
-                    fp_flash_save(d.c, d.flash_path);
-                    fp_pos_save(&d);
+                    /* Disabled: avoid baking patch drift into flash.bin while running. */
                 }
             }
             continue;
@@ -1031,6 +1066,14 @@ static void fp_controls(fp_t *z)
                     int32_t pw = fp_preset_want + dir;
                     fp_preset_want = pw < 0 ? 0 : pw;
                 } else {
+                    int k = i - (C_ENC0 - C_LEVEL);
+                    int fl = fp_loaded;
+                    int has_target = fl >= 0 && fp_core_npatch[fl] >= 0;
+                    (void)has_target;
+                    {
+                        int32_t nv = fp_kn_fb[k] + dir;
+                        fp_kn_fb[k] = nv < 0 ? 0 : nv > 127 ? 127 : nv;
+                    }
                     fp_push(K_ENC, role, dir);
                 }
             }
@@ -1168,6 +1211,7 @@ static LV2_State_Status fp_state_restore(LV2_Handle h, LV2_State_Retrieve_Functi
     if ((v = (const int32_t *)get(sh, z->k_patch, &sz, &ty, &fl)) && sz == sizeof *v && ty == z->t_int) {
         fp_dbg("state patch", (float)*v);
         fp_preset_want = *v < 0 ? 0 : *v;
+        fp_state_patch_pending = 1;
     }
     return LV2_STATE_SUCCESS;
 }
