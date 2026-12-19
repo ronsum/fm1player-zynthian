@@ -11,8 +11,11 @@ For the Zynthian developers: ZYNTHIAN-DEVELOPERS.md.
 
 The source contains no firmware: the build scripts download each firmware from its author's own repository at a pinned
 commit and build it. The GitHub releases (and the zynthian package, which installs them) are built that way by the CI
-workflow, with all nine cores: each release carries the cores' corresponding source (`fm1player-firmware-sources.tar.xz`,
-listed with their commits in `SOURCES.txt` in the bundle), `LICENSE` and `NOTICE`.
+workflow, with all nine cores, and are made only for version tags (`vX.Y.Z`). **The release bundles contain the compiled
+firmware cores.** Each firmware keeps its own licence (see `NOTICE`). Each release carries the cores' corresponding source
+(`fm1player-firmware-sources.tar.xz`, listed with their commits in `SOURCES.txt` in the bundle, plus the release's "Source
+code" archive for FM1Player's own source and build scripts), and each bundle carries `LICENSE`, `NOTICE`,
+`SOURCE-OFFER.txt` and a `licenses/` folder with the firmwares' licence texts.
 
 FM1VST itself is a macOS plugin (JUCE). Its firmware cores are plain C behind a small C ABI, so this plugin loads
 them directly and drives the device clock the way FM1VST's engine does (`engine/device.cpp`), with no JUCE.
@@ -30,8 +33,9 @@ them directly and drives the device clock the way FM1VST's engine does (`engine/
 | `widget/zynthian_widget_fm1player.py`, `widget/zynthian_widget_fm1player.html` | the Zynthian widget (the whole control-view canvas, like the Zen-1 widget) and its help page, declared in `manifest.ttl` (`zyngui:widget`) and copied into the bundle |
 | `VERSION` | the plugin version (X.Y.Z; `lv2:minorVersion` / `lv2:microVersion` in the .ttl; release tags are `vX.Y.Z`) |
 | `test/harness.c`, `test/test_widget.py` | host tests |
-| `.github/workflows/build.yml` | CI: builds the bundle with all the cores for x86_64 and arm64 (Debian trixie) and runs the host test on every push; publishes the `latest` prerelease (default branch) and `vX.Y.Z` releases |
+| `.github/workflows/build.yml` | CI: builds the bundle with all the cores for x86_64 and arm64 (Debian trixie) and runs the host test on every push; publishes `vX.Y.Z` releases (tags only) |
 | `tools/firmware_sources.sh` | `SOURCES.txt` and the firmware source tarball of a release |
+| `tools/collect_licences.sh` | copies the firmwares' licence texts into the bundle's `licenses/` folder |
 | `package/`, `tools/package_pr.py` | the zynthian package (catalog [zynthian-packages](https://github.com/zynthian/zynthian-packages), Plugins/FM1Player) and the tool that sets a release in it and sends it to the catalog |
 
 ## Install from webconf
