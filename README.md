@@ -117,7 +117,9 @@ Notes as keys, Level).
 - **What each knob sets now**: for each knob, `<knob>_val`, `<knob>_min` and `<knob>_max` outputs give the value and range
   of what it sets on the screen showing now, and a `<knob>_set` trigger input (resting at -100000) sets it. They come from
   the core's knob map (`knob_target()`: ChoralRoot, Felucca and VZ-riban have one; a knob that navigates, or a core with
-  no map, has min = max = 0 and stays a nudge). Presets has the firmware's patch list (patches.txt) as its range. A host
+  no map, uses a 0..127 fallback range: its value is the plugin's own count of the nudges and sets (not read from the
+  firmware), and a set moves the knob by the difference). Presets has the firmware's patch list (patches.txt) as its
+  range; without a patch list it has min = max = 0 and stays a nudge. A host
   that knows the convention (zynthian-ui, see ZYNTHIAN-DEVELOPERS.md) shows such a knob as a value with that range, so an
   absolute MIDI knob and its LED ring follow the real value.
 - Sounds and settings the firmware saves live in `~/.fm1player/<core>/flash.bin` (`$FM1_DATA` to move them).
@@ -127,7 +129,9 @@ Notes as keys, Level).
 - One instance per process (cores keep their state in C globals). Zynthian runs each chain's plugin in its own process, so
   several chains work, each with its own firmware.
 - Only what the knobs set is exposed (see above): its name and value texts reach Zynthian through the widget (the
-  controller is named after the parameter, its values shown as the firmware's text).
+  controller is named after the parameter, its values shown as the firmware's text). This needs a Zynthian whose engine
+  supports dynamic ranges (`zynthian_engine_jalv`, so far the testing branch); on other versions the knobs keep their own
+  names (Knob 1..4).
 - A firmware may legitimately show an empty screen (ChoralRoot's chord view with nothing held is black).
 - The audio ring keeps about 35 ms ahead, on top of the host's period.
 - The firmware's MIDI output (what the unit sends to a computer) is not forwarded.
