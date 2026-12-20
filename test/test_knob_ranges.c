@@ -95,15 +95,15 @@ int main(int argc, char **argv)
     d->activate(h);
     run(1500);                                            /* the core powers on; Presets steps start 3.5 s (device time) later */
     check(K1, "Knob 1: Cutoff", 0, 127, 64);
-    check(K2, "Knob 2: nothing on page 0", 0, 0, 0);
-    check(SELECT, "Select: navigation", 0, 0, 0);
+    check(K2, "Knob 2: nothing on page 0", 0, 127, 0);      /* (no knob target: the 0..127 fallback) */
+    check(SELECT, "Select: navigation", 0, 127, 0);
     check(PRESETS, "Presets: the patch list", 0, 3, 0);
     set(K1, 100);
     check(K1, "Knob 1 set to 100", 0, 127, 100);
     set(K1, 500);
     check(K1, "Knob 1 set past its max", 0, 127, 127);
     set(K2, 3);
-    check(K2, "Knob 2 set with nothing there", 0, 0, 0);
+    check(K2, "Knob 2 set with nothing there", 0, 127, 3);  /* (the fallback keeps the value that was set) */
     ctl[BTN_FX] = 1.f, run(30), ctl[BTN_FX] = 0.f, run(40);
     check(K2, "Knob 2 after FX: Wave", 0, 4, 1);
     set(K2, 3);

@@ -1,0 +1,35 @@
+FM1Player - Licence and Corresponding Source Notice
+===================================================
+
+Copyright (C) 2026 Ronald Summers and contributors
+
+FM1Player (the LV2 plugin, the Zynthian widget and the build scripts) is
+distributed under the GNU General Public License, version 3 (GPL-3.0-only).
+See the accompanying LICENSE file for the full licence text.
+
+The compiled FM-1 firmware cores (cores/*.fm1core) in this bundle were built
+from other authors' firmware projects. Each firmware keeps its own licence(s):
+they are listed in NOTICE, and their full texts are in the licenses/ folder of
+this bundle and in the source archive described below.
+
+This software is provided WITHOUT ANY WARRANTY; without even the implied
+warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+
+Corresponding Source Code (GPL-3.0 section 6d)
+----------------------------------------------
+The corresponding source of this bundle is offered free of charge on the same
+GitHub Release page where this archive is hosted:
+
+  https://github.com/ronsum/fm1player-zynthian/releases
+
+Open the release whose tag matches the version on the first line of
+SOURCES.txt (in this bundle), and download both:
+
+  1. fm1player-firmware-sources.tar.xz
+     The exact upstream source trees (FM1VST and each firmware project, at
+     the commits listed in SOURCES.txt) that the cores were built from.
+
+  2. "Source code" (tar.gz or zip), added by GitHub to every release
+     The FM1Player source at that release's tag: the plugin, the widget, the
+     build scripts (build.sh, build_cores.sh, build_extra_cores.sh) and the
+     adapters and patches they apply (webcore/, zen1core/).

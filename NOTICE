@@ -11,32 +11,48 @@ What is in this package
   No firmware source code and no compiled firmware is in the source package.
 
 Binary releases (the CI-built fm1player.lv2 bundles, installed by the zynthian package) contain compiled firmware
-cores (cores/*.fm1core), built from the sources listed below at the commits listed in SOURCES.txt (in the bundle).
-Their complete corresponding source is published with each release as fm1player-firmware-sources.tar.xz.
+cores (cores/*.fm1core). CI builds them from source, from the repositories and commits listed below and in SOURCES.txt
+(in the bundle), and publishes them only in releases made for a version tag (vX.Y.Z); a published release is not
+replaced or deleted. Each bundle carries LICENSE, NOTICE, SOURCE-OFFER.txt, SOURCES.txt and a licenses/ folder with the
+licence texts found in the firmware source trees. The complete corresponding source is published with the release:
+  - fm1player-firmware-sources.tar.xz: the upstream source trees the cores were built from, at the commits in SOURCES.txt;
+  - the "Source code" archive of the release tag: FM1Player's own source, including the build scripts and the adapters
+    and patches they apply (build.sh, build_cores.sh, build_extra_cores.sh, webcore/, zen1core/).
+SOURCE-OFFER.txt says how to find them. build.sh can also take cores from FM1Player's latest release instead of building
+them (see its header); those are the same release cores.
 
-Firmwares: downloaded by the build scripts from their authors' repositories, at pinned commits, onto the user's own
-machine and built there. Each keeps its own licence; the complete terms are in the downloaded trees (LICENSE,
-LICENSING.md, LICENSES/). If you distribute a built core (a *.fm1core), or an image containing one, you must provide
-its complete corresponding source and these notices under its licence.
+Firmwares: when you build them yourself, the build scripts download each one from its author's repository, at a pinned
+commit, onto your own machine and build it there. Each firmware keeps its own licence; the complete terms are in the
+downloaded trees (LICENSE, LICENSING.md, LICENSES/) and, for release bundles, in licenses/. If you distribute a built
+core (a *.fm1core), or an image containing one, you must provide its complete corresponding source and these notices
+under its licence.
 
-  Firmware       Source                                          Licence (as stated by the project)
-  choralroot     Quixotic7/FM1VST, cores/ChoralRootFM1           GPL-3.0-only (Felucca-based)
-  coralflower    Quixotic7/FM1VST, cores/CoralFlower             GPL-3.0-only
-  felucca        Quixotic7/FM1VST, cores/Felucca                 GPL-3.0-only; Leo Kuroshita (Hugelton Instruments)
-  fmini          Quixotic7/FM1VST, cores/fmini-1                 GPL-3.0-only (Felucca-based)
-  grimm          Quixotic7/FM1VST, cores/grimm                   GPL-3.0-only; with Apache-2.0 (msfa), MIT (DaisySP,
+  Firmware       Source (repository; the first five are submodules of Quixotic7/FM1VST)
+                                                                 Licence (as stated by the project)
+  choralroot     Quixotic7/ChoralRootFM1                         GPL-3.0-only (Felucca-based)
+  coralflower    FicusFicusov/CoralFlower                        GPL-3.0-only (ChoralRoot-based)
+  felucca        hugelton/Felucca                                GPL-3.0-only; Leo Kuroshita (Hugelton Instruments);
+                                                                 MIT (firmware/engines)
+  fmini          ruppert/fmini-1                                 GPL-3.0-only (Felucca-based)
+  grimm          GRiMMBIENT/grimm                                GPL-3.0-only; with Apache-2.0 (msfa), MIT (DaisySP,
                                                                  Rings) and CC0 parts; a modified Dinghy (zvenson)
   echofield      Philip-Bos/echofield-fm1                        MIT (app); MPL-2.0 (fm1-base, felucca-bsp);
-                                                                 SIL OFL 1.1 fonts
-  mutabledreams  kidbee85-beep/mutable-dreams                    GPL-3.0-only; with MIT (Mutable Instruments Plaits,
-                                                                 Rings, Elements; Emilie Gillet), MPL-2.0 (fm1-base,
-                                                                 felucca-bsp), SIL OFL 1.1 (Nunito)
+                                                                 CC0 (factory sounds); SIL OFL 1.1 fonts
+  mutabledreams  kidbee85-beep/mutable-dreams                    GPL-3.0-only (an additional grant: the earlier MIT
+                                                                 grant remains available); MIT (Mutable Instruments
+                                                                 Plaits, Rings, Elements; Emilie Gillet), MPL-2.0
+                                                                 (fm1-base, felucca-bsp; also under GPL-3.0), SIL OFL 1.1
+                                                                 (Nunito; the fm1-base fonts)
   vector37       genkigenki/Vector37                             GPL-3.0-only; Felucca platform (Leo Kuroshita);
                                                                  SIL OFL 1.1 (Terminus)
   zen1           aceyprime/zen-1                                 GPL-3.0-only; Apache-2.0 (msfa), SIL OFL 1.1 fonts,
                                                                  CC0 recordings, public-domain Moon image
-  The firmware build recipes (CMake) come from FM1VST (GPL-3.0-only) and are patched on the user's machine, not copied here.
+  The firmware build recipes (CMake) come from FM1VST (GPL-3.0-only). The build scripts change them, and the firmware
+  trees where needed (a Linux linker script, a no-op os/lock.h, adapters for the web-based firmwares), when they build;
+  those changes are in this repository's build scripts, webcore/ and zen1core/, not copied from the firmwares. Compiled
+  cores in a release include them.
 
 Combining MPL-2.0 files with GPL-3.0 code, and Apache-2.0 and MIT code with GPL-3.0 code, is permitted by those licences;
-a built core is therefore GPL-3.0-only as a whole. Names and trademarks (FM-1, Felucca, Mutable Instruments, Yamaha DX7,
-and others) belong to their owners; this package is not affiliated with or endorsed by them.
+a built core is therefore GPL-3.0-only as a whole, and each file in it keeps its own licence notice. Names and
+trademarks (FM-1, Felucca, Mutable Instruments, Yamaha DX7, and others) belong to their owners; this package is not
+affiliated with or endorsed by them.
